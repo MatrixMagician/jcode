@@ -9,12 +9,21 @@ import shutil
 import subprocess
 import tempfile
 import unittest
+from unittest import mock
 
 
 SCRIPT = Path(__file__).with_name("generate_release_notes.sh").resolve()
 
 
 class GenerateReleaseNotesTests(unittest.TestCase):
+    def setUp(self) -> None:
+        # The fixture's origin remote names the repo; CI's GITHUB_REPOSITORY
+        # would override it on forks.
+        env = mock.patch.dict(os.environ)
+        env.start()
+        self.addCleanup(env.stop)
+        os.environ.pop("GITHUB_REPOSITORY", None)
+
     def _init_repo(self, root: Path) -> None:
         def git(*args: str) -> None:
             subprocess.run(
