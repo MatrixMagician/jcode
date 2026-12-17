@@ -55,6 +55,13 @@ where
         .as_deref()
         .or(app.resume_session_id.as_deref())
         .unwrap_or(app.session.id.as_str());
+    if !crate::session::session_exists(session_id) {
+        // The daemon writes a new session's file after its first turn. Until
+        // then it owns the only copy, so record the change locally and do not
+        // create the file from this client's shadow copy.
+        update(&mut app.session);
+        return Ok(());
+    }
     let mut session = crate::session::Session::load(session_id)?;
     update(&mut session);
     session.save()?;
