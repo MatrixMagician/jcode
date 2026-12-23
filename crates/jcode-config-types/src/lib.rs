@@ -540,6 +540,9 @@ pub struct NamedProviderConfig {
     /// auto-detects it from the active model id (DeepSeek-family models
     /// support it regardless of which gateway serves them). Set `false` to
     /// suppress auto-detection for strict-schema endpoints.
+    ///
+    /// Claude models are auto-detected too, and always get their own per-model
+    /// levels rather than the DeepSeek ones.
     #[serde(
         default,
         alias = "supports-reasoning-effort",

@@ -845,7 +845,11 @@ impl OpenRouterProvider {
             };
             // Opted-in compatible endpoints may require explicit `none` to disable thinking.
             // Preserve omission for built-in and heuristic provider contracts.
-            if effort == "none" && self.reasoning_effort_support != Some(true) {
+            // Claude reasons at full default when the field is omitted.
+            if effort == "none"
+                && self.reasoning_effort_support != Some(true)
+                && self.claude_effort_ladder().is_none()
+            {
                 return false;
             }
             request["reasoning_effort"] = serde_json::json!(effort);
@@ -877,12 +881,35 @@ impl OpenRouterProvider {
         model.trim().to_ascii_lowercase().contains("deepseek")
     }
 
+    /// Effort levels for a Claude model behind a direct compat gateway, which
+    /// takes the OpenAI-style `reasoning_effort` field.
+    fn claude_effort_ladder(&self) -> Option<Vec<&'static str>> {
+        if self.builtin_azure
+            || Self::profile_supports_unified_reasoning(
+                self.profile_id.as_deref(),
+                self.send_openrouter_headers,
+            )
+            || !self
+                .model_reasoning_support()
+                .or(self.reasoning_effort_support)
+                .unwrap_or(!self.disable_reasoning_heuristics)
+        {
+            return None;
+        }
+        Some(jcode_provider_core::anthropic_selectable_efforts(
+            &self.model_snapshot(),
+        ))
+        .filter(|ladder| !ladder.is_empty())
+    }
+
     /// Does this runtime accept the DeepSeek-style `reasoning_effort` field?
     /// Priority: explicit named-profile config override, then the dedicated
     /// deepseek profile, then the active model family for direct compat
     /// endpoints (never for real OpenRouter, which uses unified reasoning).
     pub(crate) fn supports_deepseek_reasoning_effort(&self) -> bool {
-        if self.model_reasoning_support() == Some(false) {
+        // Claude's ladder has levels DeepSeek's lacks, even when the profile
+        // opts in with `supports_reasoning_effort = true`.
+        if self.model_reasoning_support() == Some(false) || self.claude_effort_ladder().is_some() {
             return false;
         }
         if let Some(explicit) = self.reasoning_effort_support {
@@ -919,6 +946,9 @@ impl OpenRouterProvider {
     /// reasoning models, and only when no explicit config override or
     /// DeepSeek-style support already applies.
     pub(crate) fn supports_openai_reasoning_effort(&self) -> bool {
+        if self.claude_effort_ladder().is_some() {
+            return true;
+        }
         if let Some(explicit) = self.model_reasoning_support() {
             return explicit;
         }
@@ -966,7 +996,13 @@ impl OpenRouterProvider {
         self.model_reasoning_config()
             .and_then(|config| config.1.clone())
             .or_else(|| {
-                if self.builtin_azure {
+                if self.claude_effort_ladder().is_some() {
+                    // Unset stays unset so the gateway keeps its own default.
+                    jcode_base::config::config()
+                        .provider
+                        .anthropic_reasoning_effort
+                        .clone()
+                } else if self.builtin_azure {
                     jcode_base::auth::azure::load_reasoning_effort()
                 } else {
                     Some(Self::configured_compat_effort().into())
@@ -985,6 +1021,10 @@ impl OpenRouterProvider {
     }
 
     pub(crate) fn normalize_reasoning_effort_for_self(&self, effort: &str) -> Option<String> {
+        if let Some(ladder) = self.claude_effort_ladder() {
+            let value = effort.trim().to_ascii_lowercase();
+            return ladder.contains(&value.as_str()).then_some(value);
+        }
         if self.supports_deepseek_reasoning_effort() {
             Self::normalize_reasoning_effort(effort)
         } else if self.supports_openai_reasoning_effort() {

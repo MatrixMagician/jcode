@@ -3354,6 +3354,146 @@ fn named_profile_model_reasoning_overrides_capability_and_default_effort() {
     assert_eq!(provider.reasoning_effort(), Some("low".to_string()));
 }
 
+const CLAUDE_FULL_LADDER: [&str; 7] = ["none", "low", "medium", "high", "xhigh", "max", "swarm"];
+
+fn claude_gateway_profile(default_model: &str) -> jcode_base::config::NamedProviderConfig {
+    jcode_base::config::NamedProviderConfig {
+        base_url: "https://compat.example.test/v1".to_string(),
+        api_key: Some("test".to_string()),
+        default_model: Some(default_model.to_string()),
+        ..Default::default()
+    }
+}
+
+#[test]
+fn named_profile_offers_each_claude_model_its_own_effort_ladder() {
+    let _lock = ENV_LOCK.lock();
+    let _namespace = EnvVarGuard::remove("JCODE_OPENROUTER_CACHE_NAMESPACE");
+    let provider = OpenRouterProvider::new_named_openai_compatible(
+        "easycli",
+        &claude_gateway_profile("claude-opus-5-6"),
+    )
+    .unwrap();
+
+    for model in [
+        "claude-opus-5-6",
+        "claude-sonnet-5-6",
+        "claude-haiku-5-5",
+        "claude-fable-5-2",
+        "claude-opus-7",
+    ] {
+        provider.set_model(model).unwrap();
+        assert_eq!(provider.available_efforts(), CLAUDE_FULL_LADDER, "{model}");
+        for effort in CLAUDE_FULL_LADDER {
+            provider.set_reasoning_effort(effort).unwrap();
+            assert_eq!(provider.reasoning_effort().as_deref(), Some(effort));
+        }
+        assert!(provider.set_reasoning_effort("minimal").is_err(), "{model}");
+    }
+
+    provider.set_model("claude-sonnet-4-6").unwrap();
+    assert_eq!(
+        provider.available_efforts(),
+        vec!["none", "low", "medium", "high", "max", "swarm"]
+    );
+    assert!(provider.set_reasoning_effort("xhigh").is_err());
+}
+
+#[test]
+fn named_profile_claude_effort_ladder_follows_capability_settings() {
+    let _lock = ENV_LOCK.lock();
+    let _namespace = EnvVarGuard::remove("JCODE_OPENROUTER_CACHE_NAMESPACE");
+
+    // (provider supports_reasoning_effort, model reasoning, heuristics disabled, offered)
+    for (support, reasoning, disabled, offered) in [
+        (Some(true), None, false, true),
+        (None, Some(true), false, true),
+        (Some(false), Some(true), false, true),
+        (None, Some(true), true, true),
+        (Some(true), None, true, true),
+        (Some(false), None, false, false),
+        (None, Some(false), false, false),
+        (Some(true), Some(false), false, false),
+        (None, None, true, false),
+    ] {
+        let config = jcode_base::config::NamedProviderConfig {
+            supports_reasoning_effort: support,
+            disable_reasoning_heuristics: disabled,
+            models: vec![jcode_base::config::NamedProviderModelConfig {
+                id: "claude-opus-5-6".to_string(),
+                reasoning,
+                ..Default::default()
+            }],
+            ..claude_gateway_profile("claude-opus-5-6")
+        };
+        let provider = OpenRouterProvider::new_named_openai_compatible("easycli", &config).unwrap();
+        let case = format!("support={support:?} reasoning={reasoning:?} disabled={disabled}");
+        if offered {
+            assert_eq!(provider.available_efforts(), CLAUDE_FULL_LADDER, "{case}");
+        } else {
+            assert!(provider.available_efforts().is_empty(), "{case}");
+            assert!(provider.set_reasoning_effort("high").is_err(), "{case}");
+            assert_eq!(provider.reasoning_effort(), None, "{case}");
+        }
+    }
+}
+
+#[test]
+fn named_profile_applies_per_model_claude_effort() {
+    let _lock = ENV_LOCK.lock();
+    let _namespace = EnvVarGuard::remove("JCODE_OPENROUTER_CACHE_NAMESPACE");
+    let model = |id: &str, effort: &str| jcode_base::config::NamedProviderModelConfig {
+        id: id.to_string(),
+        reasoning_effort: Some(effort.to_string()),
+        ..Default::default()
+    };
+    let config = jcode_base::config::NamedProviderConfig {
+        models: vec![
+            model("claude-opus-5-6", "max"),
+            model("claude-haiku-5-5", "none"),
+        ],
+        ..claude_gateway_profile("claude-opus-5-6")
+    };
+
+    let provider = OpenRouterProvider::new_named_openai_compatible("easycli", &config).unwrap();
+    assert_eq!(provider.reasoning_effort().as_deref(), Some("max"));
+    provider.set_model("claude-haiku-5-5").unwrap();
+    assert_eq!(provider.reasoning_effort().as_deref(), Some("none"));
+}
+
+#[test]
+fn named_profile_claude_default_effort_comes_from_anthropic_config() {
+    // Child process: the config cache is global and reads these once.
+    if jcode_env::var_os("JCODE_TEST_CLAUDE_EFFORT_CHILD").is_none() {
+        let home = TempDir::new().unwrap();
+        let output = jcode_env::command(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                std::thread::current().name().unwrap(),
+                "--nocapture",
+            ])
+            .env("JCODE_TEST_CLAUDE_EFFORT_CHILD", "1")
+            .env("JCODE_HOME", home.path())
+            .env("JCODE_OPENAI_REASONING_EFFORT", "low")
+            .env("JCODE_ANTHROPIC_REASONING_EFFORT", "high")
+            .output()
+            .expect("run isolated config test");
+        assert!(
+            output.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+    let provider = OpenRouterProvider::new_named_openai_compatible(
+        "easycli",
+        &claude_gateway_profile("claude-opus-5-6"),
+    )
+    .unwrap();
+    assert_eq!(provider.reasoning_effort().as_deref(), Some("high"));
+}
+
 /// Regression: when the shared interactive server boots an `OpenRouterProvider`
 /// without binding `profile_id` (the deferred-auth bootstrap path used by the
 /// TUI server), a session-routing `<name>:` prefix for a *user-defined* named

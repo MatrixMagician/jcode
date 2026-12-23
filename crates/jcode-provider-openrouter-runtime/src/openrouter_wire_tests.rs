@@ -738,3 +738,41 @@ fn grok_build_subscription_request_spoofs_grok_cli_and_uses_oidc_bearer() {
     assert_eq!(body["messages"][0]["role"], "system");
     assert!(body.get("reasoning_effort").is_none());
 }
+
+#[test]
+fn claude_gateway_request_sends_selected_reasoning_effort() {
+    let _lock = ENV_LOCK.lock();
+    let _namespace = EnvVarGuard::remove("JCODE_OPENROUTER_CACHE_NAMESPACE");
+
+    // `none` must be explicit: omitting the field leaves Claude at full default.
+    for effort in ["max", "none"] {
+        let (api_base, request_rx) = spawn_single_response_chat_server();
+        let profile = jcode_base::config::NamedProviderConfig {
+            base_url: api_base,
+            api_key: Some("test-key".into()),
+            default_model: Some("claude-haiku-5-5".into()),
+            ..Default::default()
+        };
+        let provider =
+            OpenRouterProvider::new_named_openai_compatible("easycli", &profile).unwrap();
+        provider.set_reasoning_effort(effort).unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let mut stream = provider
+                .complete(&[Message::user("hello")], &[], "test", None)
+                .await
+                .unwrap();
+            while let Some(event) = stream.next().await {
+                event.unwrap();
+            }
+        });
+        let request = request_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(
+            request.contains(&format!(r#""reasoning_effort":"{effort}""#)),
+            "{request}"
+        );
+    }
+}
