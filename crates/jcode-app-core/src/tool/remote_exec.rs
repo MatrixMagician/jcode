@@ -27,6 +27,9 @@ use std::sync::{Arc, Mutex as StdMutex};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::sync::{mpsc, oneshot};
 
+mod receipt_images;
+pub(crate) use receipt_images::ReceiptImages;
+
 /// Shell command that starts the execution worker.
 pub const WORKER_ENV: &str = "JCODE_EXEC_WORKER";
 /// Working directory inside the execution environment. Replaces the runtime's
@@ -72,11 +75,16 @@ const ROUTED: &[&str] = &["bash", "read", "write", "edit", "apply_patch", "agent
 
 /// Longest foreground command the worker runs before `bash` promotes it into
 /// the worker's own background manager, where the runtime cannot follow.
-const BACKGROUND_COMMAND_TIMEOUT_MS: u64 = 600_000;
-/// Include delivery time in both the caller's deadline and the reverse worker's
-/// grace period for returning already accepted calls on a retiring connection.
-const TOOL_REPLY_TIMEOUT: std::time::Duration =
-    std::time::Duration::from_millis(BACKGROUND_COMMAND_TIMEOUT_MS + 30_000);
+const BACKGROUND_COMMAND_TIMEOUT_MS: u64 = super::bash::MAX_FOREGROUND_TIMEOUT_MS;
+const BASH_WIRE_BUDGET: std::time::Duration = transport::WRITE_LIMIT.saturating_mul(2);
+/// The clock starts before the outbound write, not when the shell starts.
+/// Allow both writes plus some scheduling/settlement time. Retirement uses
+/// the same maximum so it cannot truncate an accepted command's receipt.
+pub(crate) const TOOL_REPLY_TIMEOUT: std::time::Duration =
+    std::time::Duration::from_millis(BACKGROUND_COMMAND_TIMEOUT_MS)
+        .saturating_add(BASH_WIRE_BUDGET)
+        .saturating_add(std::time::Duration::from_secs(15));
+const OTHER_TOOL_REPLY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(630);
 
 /// Set in the worker process so it executes locally instead of re-routing.
 static WORKER_MODE: AtomicBool = AtomicBool::new(false);
@@ -145,6 +153,9 @@ enum Frame {
     InferEvent {
         id: u64,
         event: Box<crate::message::StreamEvent>,
+        /// Token counter layout only, never an account, provider or price.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        input_includes_cache: Option<bool>,
     },
     InferEnd {
         id: u64,
@@ -156,6 +167,9 @@ enum Frame {
     ProbeEnv {
         id: u64,
         working_dir: Option<PathBuf>,
+        // Older probe-capable peers ignore this field and send normal EnvInfo.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        health_only: bool,
     },
     EnvInfo {
         id: u64,
@@ -270,14 +284,57 @@ where
     R: AsyncRead + Unpin + Send + 'static,
     W: AsyncWrite + Unpin + Send + 'static,
 {
+    attach_gateway_worker_stream(
+        session_id,
+        env_name,
+        client_env,
+        reader,
+        writer,
+        working_dir,
+        false,
+    )
+    .await
+}
+
+/// Only a worker that explicitly negotiated `probe_env.v1` on this stream
+/// can be sent a liveness probe. Legacy and anonymous peers opt out.
+pub(crate) async fn attach_gateway_worker_stream<R, W>(
+    session_id: impl Into<String>,
+    env_name: Option<String>,
+    client_env: Option<String>,
+    reader: R,
+    writer: W,
+    working_dir: Option<PathBuf>,
+    probe_env: bool,
+) -> tokio::sync::oneshot::Receiver<()>
+where
+    R: AsyncRead + Unpin + Send + 'static,
+    W: AsyncWrite + Unpin + Send + 'static,
+{
     let session_id = session_id.into();
+    if sandbox::managed(&session_id) {
+        // The Cloud scope accepts only verified broker or explicit share connections.
+        return oneshot::channel().1;
+    }
     let announced = env_name
         .map(|n| sanitize_env_name(&n))
-        .filter(|n| !n.is_empty());
+        .filter(|n| !n.is_empty())
+        // Keep an actual machine named sandbox addressable without letting it
+        // impersonate the broker's public or internal slot.
+        .map(|n| {
+            if n == sandbox::NAME {
+                "device:sandbox".into()
+            } else {
+                n
+            }
+        });
     let name = announced
         .clone()
         .unwrap_or_else(|| DEFAULT_ENV_NAME.to_string());
     let (client, disconnected) = spawn_client_io(reader, writer, None, announced, client_env);
+    if probe_env {
+        client.enable_probes();
+    }
     let config = SessionWorkerConfig {
         command: String::new(),
         working_dir,
@@ -293,26 +350,27 @@ where
                 connected_at: Some(std::time::SystemTime::now()),
             },
         );
-        // Become active when nothing is active, when this is the active env
-        // reconnecting, or when the active env is offline (failover only
-        // happens to an environment that is actually reachable).
+        // A different machine coming online does not own a hosted turn's
+        // checkout. Reconnect the same slot or wait for an explicit switch.
         let take = match entry.active.as_deref() {
             None => true,
+            Some(sandbox::SLOT) => false,
             Some(active) if active == name => true,
+            Some(_) if policy::scoped(&session_id) => false,
             Some(active) => !entry.envs.get(active).is_some_and(EnvSlot::online),
         };
         if take {
             entry.active = Some(name.clone());
+            // Publish the selected slot and its registration atomically.
+            SESSION_WORKERS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(session_id.clone(), config);
         }
         take
     };
-    if make_active {
-        {
-            let mut map = SESSION_WORKERS.lock().unwrap_or_else(|e| e.into_inner());
-            map.insert(session_id.clone(), config);
-        }
-        let mut pool = CLIENTS.lock().await;
-        pool.insert(session_id, client);
+    if make_active && !dispatch::native(&session_id) {
+        CLIENTS.lock().await.insert(session_id, client);
     }
     ENV_CHANGED.notify_waiters();
     disconnected
@@ -339,9 +397,7 @@ struct EnvSlot {
 
 impl EnvSlot {
     fn online(&self) -> bool {
-        self.client
-            .as_ref()
-            .is_some_and(|c| c.alive.load(Ordering::Relaxed) && !c.frames.is_closed())
+        self.client.as_ref().is_some_and(|c| c.online())
     }
 }
 
@@ -349,6 +405,8 @@ impl EnvSlot {
 struct SessionEnvs {
     envs: std::collections::BTreeMap<String, EnvSlot>,
     active: Option<String>,
+    sandbox_turn: std::sync::Weak<sandbox::Permit>,
+    shared: Option<mobile_device::Selection>,
 }
 
 /// Named execution environments per session.
@@ -361,6 +419,19 @@ const SWARM_CHILD_PREFIX: &str = "gateway-swarm:::";
 struct SwarmTarget {
     parent: String,
     name: String,
+}
+
+impl SessionEnvs {
+    // A pinned slot is not permission to use a warm native sandbox once
+    // the parent has lost authorization. Never follow its mutable selection.
+    fn swarm_slot(&self, parent: &str, name: &str) -> Option<&EnvSlot> {
+        if name == sandbox::SLOT && !sandbox::managed(parent) {
+            self.sandbox_turn.upgrade()?;
+        }
+        self.envs
+            .get(name)
+            .filter(|slot| slot.config.command.is_empty() && slot.online())
+    }
 }
 
 static SWARM_TARGETS: std::sync::LazyLock<StdMutex<HashMap<String, Arc<SwarmTarget>>>> =
@@ -378,8 +449,8 @@ impl Drop for SwarmBinding {
     }
 }
 
-/// Keep this guard for the child's lifetime. Only a live reverse-connected
-/// worker can be inherited, never a command, another alias or the global pool.
+/// Keep this guard for the child's lifetime. Only a live device or authorized
+/// sandbox can be inherited, never a command, another alias or the global pool.
 pub(crate) fn bind_swarm_child(
     parent: &str,
     child: &str,
@@ -399,14 +470,25 @@ pub(crate) fn bind_swarm_child(
         .get(parent)
         .and_then(|entry| {
             let name = entry.active.as_ref()?;
-            entry.envs.get(name)?.online().then_some(name)
+            entry.swarm_slot(parent, name).map(|_| name)
         })
-        .context("swarm parent has no live attached worker")?;
+        .context(
+            if sandbox::managed(parent)
+                || envs
+                    .get(parent)
+                    .is_some_and(|entry| entry.active.as_deref() == Some(sandbox::SLOT))
+            {
+                sandbox::NO_ENV
+            } else {
+                "swarm parent has no live attached worker"
+            },
+        )?;
     let workers = SESSION_WORKERS.lock().unwrap_or_else(|e| e.into_inner());
     anyhow::ensure!(
-        workers
-            .get(parent)
-            .is_some_and(|cfg| cfg.command.is_empty()),
+        name == sandbox::SLOT
+            || workers
+                .get(parent)
+                .is_some_and(|cfg| cfg.command.is_empty()),
         "swarm parent is not using an attached worker"
     );
     let mut targets = SWARM_TARGETS.lock().unwrap_or_else(|e| e.into_inner());
@@ -418,7 +500,8 @@ pub(crate) fn bind_swarm_child(
             name: name.clone(),
         }),
     );
-    Ok(SwarmBinding(child.to_owned()))
+    let activity = jcode_serverless::gateway::EnvironmentActivity::worker_lifetime(parent);
+    Ok((SwarmBinding(child.to_owned()), activity))
 }
 
 fn swarm_target(child: &str) -> Result<Arc<SwarmTarget>> {
@@ -432,14 +515,13 @@ fn swarm_target(child: &str) -> Result<Arc<SwarmTarget>> {
 
 fn swarm_worker(target: &SwarmTarget) -> Option<(Arc<Client>, Option<PathBuf>)> {
     let envs = SESSION_ENVS.lock().unwrap_or_else(|e| e.into_inner());
-    let slot = envs.get(&target.parent)?.envs.get(&target.name)?;
-    if !slot.online() {
-        return None;
-    }
+    let slot = envs
+        .get(&target.parent)?
+        .swarm_slot(&target.parent, &target.name)?;
     Some((slot.client.clone()?, slot.config.working_dir.clone()))
 }
 
-async fn swarm_client(child: &str) -> Result<(Arc<Client>, Option<PathBuf>)> {
+async fn swarm_client(child: &str) -> Result<(Arc<SwarmTarget>, Arc<Client>, Option<PathBuf>)> {
     let target = swarm_target(child)?;
     let deadline = tokio::time::Instant::now() + REQUIRED_WORKER_RECONNECT_WAIT;
     loop {
@@ -450,9 +532,13 @@ async fn swarm_client(child: &str) -> Result<(Arc<Client>, Option<PathBuf>)> {
             Arc::ptr_eq(&target, &swarm_target(child)?),
             "swarm child binding changed"
         );
-        if let Some(worker) = worker {
-            return Ok(worker);
+        if let Some((client, cwd)) = worker {
+            return Ok((target, client, cwd));
         }
+        anyhow::ensure!(
+            target.name != sandbox::SLOT,
+            "Sandbox is offline. Ask the coordinator to use the env tool with action=sandbox."
+        );
         tokio::time::timeout_at(deadline, notified)
             .await
             .context("swarm parent's attached worker is offline")?;
@@ -464,6 +550,28 @@ async fn swarm_client(child: &str) -> Result<(Arc<Client>, Option<PathBuf>)> {
 /// environment costs no model tokens.
 static ENV_CHANGED: tokio::sync::Notify = tokio::sync::Notify::const_new();
 
+/// Update display-only transport liveness without selecting or visiting a slot.
+pub(crate) fn refresh_activity(session: &str) {
+    use jcode_serverless::gateway::EnvironmentActivity;
+    if sandbox::managed(session) {
+        // Direct chats have account- and chat-scoped presence, not native slots.
+        return EnvironmentActivity::refresh(session);
+    }
+    let live = {
+        let envs = SESSION_ENVS.lock().unwrap_or_else(|e| e.into_inner());
+        envs.get(session)
+            .into_iter()
+            .flat_map(|entry| entry.envs.values())
+            .filter(|slot| slot.online())
+            .filter_map(|slot| {
+                let client = slot.client.as_ref()?;
+                Some((client.activity_target()?, Arc::downgrade(&client.alive)))
+            })
+            .collect()
+    };
+    EnvironmentActivity::refresh_native(session, &live);
+}
+
 #[path = "remote_exec/environments.rs"]
 mod environments;
 pub use environments::{EnvStatus, EnvWaitOutcome, list_envs, switch_env, wait_for_env};
@@ -471,6 +579,12 @@ pub use environments::{EnvStatus, EnvWaitOutcome, list_envs, switch_env, wait_fo
 /// Short guidance appended to disconnect errors so the agent can pick a
 /// sensible next step instead of retrying blindly.
 fn env_hint(session_id: &str) -> String {
+    if sandbox::managed(session_id) {
+        return " Verify the previous outcome before retrying. Use env action=list to check the current device or sandbox.".into();
+    }
+    if sandbox::selected(session_id) {
+        return " Use the env tool with action=sandbox to reconnect. Verify the previous outcome before retrying.".into();
+    }
     let envs = list_envs(session_id);
     if envs.is_empty() {
         return String::new();
@@ -503,20 +617,20 @@ fn env_hint(session_id: &str) -> String {
 
 /// Remove a session's worker registration and tear down its live worker if any.
 pub async fn unregister_session_worker(session_id: &str) {
-    SESSION_ENVS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .remove(session_id);
-    ENV_CHANGED.notify_waiters();
     {
+        let mut envs = SESSION_ENVS.lock().unwrap_or_else(|e| e.into_inner());
         let mut map = SESSION_WORKERS.lock().unwrap_or_else(|e| e.into_inner());
+        envs.remove(session_id);
         map.remove(session_id);
     }
+    ENV_CHANGED.notify_waiters();
     let mut pool = CLIENTS.lock().await;
     pool.remove(session_id);
 }
 
+pub(crate) mod mobile_device;
 mod policy;
+pub(crate) mod sandbox;
 pub(crate) use policy::scoped as reserved_worker_scope;
 
 mod dispatch;
@@ -548,16 +662,24 @@ pub(crate) use speech::register_speech;
 /// Never follow the active workspace, a swarm alias or a command worker.
 fn submitting_worker(session_id: &str, client_env: &str) -> Result<Option<Arc<Client>>> {
     let envs = SESSION_ENVS.lock().unwrap_or_else(|e| e.into_inner());
-    let mut matching = envs
-        .get(session_id)
-        .into_iter()
-        .flat_map(|entry| entry.envs.values())
-        .filter(|slot| slot.online() && slot.config.command.is_empty())
-        .filter_map(|slot| slot.client.as_ref())
-        .filter(|client| client.client_env.as_deref() == Some(client_env));
-    let client = matching.next().cloned();
+    Ok(submitting_slot(envs.get(session_id), client_env)?.map(|(_, client)| client.clone()))
+}
+
+fn submitting_slot<'a>(
+    entry: Option<&'a SessionEnvs>,
+    client_env: &str,
+) -> Result<Option<(&'a str, &'a Arc<Client>)>> {
+    let Some(entry) = entry else { return Ok(None) };
+    let mut matching = entry.envs.iter().filter_map(|(name, slot)| {
+        let client = slot.client.as_ref()?;
+        (slot.config.command.is_empty()
+            && client.client_env.as_deref() == Some(client_env)
+            && client.online())
+        .then_some((name.as_str(), client))
+    });
+    let worker = matching.next();
     anyhow::ensure!(matching.next().is_none(), "ambiguous submitting worker");
-    Ok(client)
+    Ok(worker)
 }
 
 const GLOBAL_POOL_KEY: &str = "__default__";
@@ -571,7 +693,15 @@ pub(crate) async fn selected_worker_usage(
     session_id: &str,
     submitting_env: Option<&str>,
 ) -> (Option<String>, Option<bool>) {
-    let client = if session_id.starts_with(SWARM_CHILD_PREFIX) {
+    let client = if sandbox::managed(session_id) {
+        mobile_device::current(session_id)
+            .ok()
+            .map(|(client, _)| client)
+    } else if dispatch::native(session_id) {
+        dispatch::native_client(session_id)
+            .ok()
+            .map(|(client, _)| client)
+    } else if session_id.starts_with(SWARM_CHILD_PREFIX) {
         match swarm_target(session_id) {
             Ok(target) => swarm_worker(&target),
             Err(error) => {
@@ -615,8 +745,17 @@ pub(crate) fn merge_worker_usage(
 }
 
 async fn client_for(session_id: &str) -> Result<(Arc<Client>, Option<PathBuf>)> {
+    if dispatch::native(session_id) {
+        // A known offline slot should return a definite not-run result now.
+        // Waiting or switching is a separate, explicit decision by the agent.
+        return dispatch::native_client(session_id);
+    }
+    if sandbox::selected(session_id) {
+        return sandbox::client(session_id).context(sandbox::NO_ENV);
+    }
     if session_id.starts_with(SWARM_CHILD_PREFIX) {
-        return swarm_client(session_id).await;
+        let (_, client, cwd) = swarm_client(session_id).await?;
+        return Ok((client, cwd));
     }
     match client_for_once(session_id).await {
         Err(error) if worker_required(session_id) => {
@@ -635,6 +774,9 @@ async fn client_for(session_id: &str) -> Result<(Arc<Client>, Option<PathBuf>)> 
 }
 
 async fn client_for_once(session_id: &str) -> Result<(Arc<Client>, Option<PathBuf>)> {
+    if dispatch::native(session_id) {
+        return dispatch::native_client(session_id);
+    }
     if session_id.starts_with(SWARM_CHILD_PREFIX) {
         let target = swarm_target(session_id)?;
         return swarm_worker(&target).context("swarm worker is offline");
@@ -679,10 +821,20 @@ async fn client_for_once(session_id: &str) -> Result<(Arc<Client>, Option<PathBu
 
 /// Run one routed tool call in the execution environment.
 pub(crate) async fn execute(name: &str, input: Value, ctx: &ToolContext) -> Result<ToolOutput> {
-    if name == "bash" && input.get("run_in_background").and_then(Value::as_bool) == Some(true) {
-        return execute_background(input, ctx).await;
-    }
-    call(name, input, ctx).await
+    let start_by = if name == "bash" {
+        if input.get("run_in_background").and_then(Value::as_bool) == Some(true) {
+            return execute_background(input, ctx).await;
+        }
+        let timeout_ms =
+            super::bash::foreground_timeout_ms(input.get("timeout").and_then(Value::as_u64));
+        // Both frame writes are outside the worker's own foreground timer.
+        super::codemode::bash_start_deadline(
+            std::time::Duration::from_millis(timeout_ms) + BASH_WIRE_BUDGET,
+        )?
+    } else {
+        None
+    };
+    call(name, input, ctx, start_by).await
 }
 
 /// `bash` with `run_in_background`: the command runs in the foreground of the
@@ -707,8 +859,16 @@ async fn execute_background(mut input: Value, ctx: &ToolContext) -> Result<ToolO
         fields.insert("run_in_background".into(), Value::Bool(false));
         fields.insert("timeout".into(), BACKGROUND_COMMAND_TIMEOUT_MS.into());
     }
-    let task_ctx = ctx.clone();
-    let handle = tokio::spawn(async move { call("bash", input, &task_ctx).await });
+    let handle = if reserved_worker_scope(&ctx.session_id) {
+        // Never report a background task, or let it follow a later binding,
+        // if there was no worker when the model actually requested Bash.
+        let request = submit_call("bash", input, ctx).await?;
+        let session = ctx.session_id.clone();
+        tokio::spawn(async move { receive_call(request, &session).await })
+    } else {
+        let task_ctx = ctx.clone();
+        tokio::spawn(async move { call("bash", input, &task_ctx, None).await })
+    };
     let info = crate::background::global()
         .adopt_with_options(
             "bash",
@@ -735,25 +895,70 @@ async fn execute_background(mut input: Value, ctx: &ToolContext) -> Result<ToolO
     )))
 }
 
-async fn call(name: &str, input: Value, ctx: &ToolContext) -> Result<ToolOutput> {
-    let (client, configured_dir) = client_for(&ctx.session_id).await?;
-    let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-    let mut request = client.submit(Frame::Call {
-        id,
+async fn call(
+    name: &str,
+    input: Value,
+    ctx: &ToolContext,
+    start_by: Option<tokio::time::Instant>,
+) -> Result<ToolOutput> {
+    let submit = submit_call(name, input, ctx);
+    let request = if let Some(deadline) = start_by {
+        // Admission can await a probe or reconnect. There is no await after
+        // enqueue in submit_call. Never race a submitted call's receipt.
+        tokio::select! {
+            biased;
+            _ = tokio::time::sleep_until(deadline) => anyhow::bail!(super::codemode::BASH_NOT_RUN),
+            result = submit => result?,
+        }
+    } else {
+        submit.await?
+    };
+    receive_call(request, &ctx.session_id).await
+}
+
+async fn submit_call(name: &str, input: Value, ctx: &ToolContext) -> Result<transport::Request> {
+    let call = |configured_dir: Option<PathBuf>| Frame::Call {
+        id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
         name: name.into(),
         input,
         session_id: ctx.session_id.clone(),
         message_id: ctx.message_id.clone(),
         tool_call_id: ctx.tool_call_id.clone(),
         working_dir: configured_dir.or_else(|| ctx.working_dir.clone()),
-    })?;
+    };
+    let (client, mut request) = if dispatch::native(&ctx.session_id) {
+        dispatch::submit_native(&ctx.session_id, call).await?
+    } else if ctx.session_id.starts_with(SWARM_CHILD_PREFIX) {
+        dispatch::submit_swarm(&ctx.session_id, call).await?
+    } else {
+        let (client, configured_dir) = if sandbox::managed(&ctx.session_id) {
+            anyhow::ensure!(ROUTED.contains(&name), "unsupported Cloud workspace tool");
+            mobile_device::current(&ctx.session_id)?
+        } else {
+            client_for(&ctx.session_id).await?
+        };
+        let request = client.submit(call(configured_dir))?;
+        (client, request)
+    };
+    request.activity = client.observe(&ctx.session_id, true);
+    Ok(request)
+}
+
+async fn receive_call(mut request: transport::Request, session_id: &str) -> Result<ToolOutput> {
     // A submitted call may already have changed the workspace. Neither a
     // disconnect nor a late reply authorizes the next inference to repeat it.
-    let frame = request.recv(TOOL_REPLY_TIMEOUT).await.map_err(|err| {
-        anyhow::Error::new(UnknownToolOutcome::new(format!(
-            "{err}.{}",
-            env_hint(&ctx.session_id)
-        )))
+    let limit = if request.bash {
+        TOOL_REPLY_TIMEOUT
+    } else {
+        OTHER_TOOL_REPLY_TIMEOUT
+    };
+    let frame = request.recv(limit).await.map_err(|err| {
+        let hint = if policy::scoped(session_id) {
+            " A dispatched tool may have run. Do not replay it.".to_owned()
+        } else {
+            env_hint(session_id)
+        };
+        anyhow::Error::new(UnknownToolOutcome::new(format!("{err}.{hint}")))
     })?;
     let Frame::Result {
         output,
@@ -769,7 +974,7 @@ async fn call(name: &str, input: Value, ctx: &ToolContext) -> Result<ToolOutput>
     if let Some(error) = error {
         return Err(anyhow::Error::msg(error));
     }
-    Ok(ToolOutput {
+    let receipt = ToolOutput {
         output,
         title,
         metadata,
@@ -781,7 +986,21 @@ async fn call(name: &str, input: Value, ctx: &ToolContext) -> Result<ToolOutput>
                 label: image.label,
             })
             .collect(),
-    })
+    };
+    // Older workers promote even gateway-owned background Bash to their own
+    // background manager on timeout. The gateway cannot follow that ID. It
+    // is neither an exit nor permission to continue or dispatch again.
+    if request.bash
+        && receipt
+            .metadata
+            .as_ref()
+            .is_some_and(|m| m["timeout_promoted"] == true)
+    {
+        return Err(UnknownToolOutcome::new(
+            "Bash continued on the execution device after its timeout. No final receipt reached this runtime. Check the original device and do not rerun the command.",
+        ).with_partial(receipt).into());
+    }
+    Ok(receipt)
 }
 
 // Keep the original public path for runtime and TUI callers.
@@ -793,6 +1012,7 @@ pub async fn probe_env(session_id: &str, working_dir: Option<PathBuf>) -> Result
     let mut request = client.submit(Frame::ProbeEnv {
         id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
         working_dir: configured_dir.or(working_dir),
+        health_only: false,
     })?;
     let Frame::EnvInfo { info, .. } = request.recv(std::time::Duration::from_secs(15)).await?
     else {
@@ -854,10 +1074,13 @@ impl crate::provider::Provider for NoModel {
 mod worker;
 mod worker_callbacks;
 #[cfg(test)]
+pub(crate) use worker::serve_test_share;
+#[cfg(test)]
 use worker::*;
 pub(crate) use worker::{WorkerLifecycle, connect_worker_to_gateway_controlled};
 pub use worker::{
     connect_worker_to_gateway, connect_worker_to_gateway_ready, run_worker, run_worker_stdio,
+    share_mobile_device,
 };
 
 impl Registry {

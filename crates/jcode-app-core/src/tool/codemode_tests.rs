@@ -50,6 +50,9 @@ impl Tool for JsonTool {
 
     async fn execute(&self, input: Value, _ctx: ToolContext) -> Result<ToolOutput> {
         self.0.fetch_add(1, Ordering::SeqCst);
+        if input["panic"] == true {
+            panic!("test panic after dispatch");
+        }
         if input["lost"] == true {
             return Err(crate::tool::remote_exec::UnknownToolOutcome::new("test").into());
         }
@@ -83,6 +86,321 @@ async fn a_caught_javascript_error_cannot_hide_lost_dispatch() {
         "{error:#}"
     );
     assert_eq!(counter.0.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn nested_receipt_loss_is_known_before_draining_a_pending_sibling() {
+    use crate::tool::{FOREGROUND_RECEIPTS, batch::BatchTool, remote_exec::UnknownToolOutcome};
+    use tokio::sync::Notify;
+    struct Probe {
+        started: Notify,
+        finish: Notify,
+    }
+    #[async_trait::async_trait]
+    impl Tool for Probe {
+        fn name(&self) -> &str {
+            "probe"
+        }
+        fn description(&self) -> &str {
+            "Hold one call while another loses its receipt"
+        }
+        fn parameters_schema(&self) -> Value {
+            json!({"type":"object"})
+        }
+        async fn execute(&self, input: Value, _: ToolContext) -> Result<ToolOutput> {
+            if input["hold"] == true {
+                self.started.notify_one();
+                self.finish.notified().await;
+                Ok(ToolOutput::new("received"))
+            } else {
+                self.started.notified().await;
+                Err(UnknownToolOutcome::new("lost").into())
+            }
+        }
+    }
+    let registry = registry().await;
+    registry
+        .register(
+            "batch".into(),
+            Arc::new(BatchTool::new(registry.downgrade())),
+        )
+        .await;
+    for (name, input) in [
+        (
+            "batch",
+            json!({"tool_calls":[{"tool":"probe","hold":true},{"tool":"probe"}]}),
+        ),
+        (
+            "codemode",
+            json!({"code":"return await Promise.all([tools.probe({hold:true}), tools.probe({})]);"}),
+        ),
+    ] {
+        let probe = Arc::new(Probe {
+            started: Notify::new(),
+            finish: Notify::new(),
+        });
+        registry.register("probe".into(), probe.clone()).await;
+        let lost = Arc::new(Notify::new());
+        let observed = lost.clone();
+        let mut call = std::pin::pin!(FOREGROUND_RECEIPTS.scope(
+            Some(Arc::new(move |error| {
+                assert!(error.is::<UnknownToolOutcome>());
+                observed.notify_one();
+            })),
+            registry.execute(name, input, ctx("nested-receipts"))
+        ));
+        tokio::select! {
+            _ = lost.notified() => (),
+            _ = &mut call => panic!("{name} abandoned the sibling"),
+            _ = tokio::time::sleep(Duration::from_secs(3)) => panic!("{name} hid the lost receipt"),
+        }
+        probe.finish.notify_one();
+        let result = tokio::time::timeout(Duration::from_secs(3), call)
+            .await
+            .unwrap();
+        assert!(result.unwrap_err().is::<UnknownToolOutcome>());
+    }
+}
+
+#[tokio::test]
+async fn compound_caught_host_panic_closes_admission_before_the_next_call() {
+    let registry = registry().await;
+    let counter = Arc::new(JsonTool::default());
+    registry.register("lookup".into(), counter.clone()).await;
+    let error = registry
+        .execute(
+            "codemode",
+            json!({"code": r#"
+                try { await tools.lookup({panic:true}); } catch (_) {}
+                try { await tools.lookup({id:2}); } catch (_) {}
+                return 'done';
+            "#}),
+            ctx("codemode-caught-panic"),
+        )
+        .await
+        .unwrap_err();
+    assert!(error.is::<crate::tool::remote_exec::UnknownToolOutcome>());
+    assert_eq!(counter.0.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn compound_env_waits_share_one_deadline_without_changing_standalone_defaults() -> Result<()>
+{
+    let registry = registry().await;
+    let session = "codemode-env-budget";
+    registry
+        .register("env".into(), Arc::new(crate::tool::env::EnvTool::new()))
+        .await;
+    let start = tokio::time::Instant::now();
+    let report = registry
+        .execute(
+            "codemode",
+            json!({"code": r#"
+                const wait = {action:'wait', name:'missing', intent:'wait for test device'};
+                return [await tools.env({...wait, timeout_seconds:230}),
+                        await tools.env(wait),
+                        await tools.env({...wait, timeout_seconds:3600})];
+            "#}),
+            ctx(session),
+        )
+        .await?;
+    assert!(report.output.contains("Timed out after 230s"), "{report:?}");
+    assert!(
+        (280..290).contains(&start.elapsed().as_secs()),
+        "{report:?}"
+    );
+    assert!(report.output.contains("Timed out after 0s"), "{report:?}");
+    let standalone = registry
+        .execute(
+            "env",
+            json!({"action":"wait", "name":"missing", "intent":"wait for test device"}),
+            ctx(session),
+        )
+        .await?;
+    assert!(standalone.output.contains("Timed out after 600s"));
+    Ok(())
+}
+
+mod bash_budget {
+    use super::*;
+    use crate::tool::{bash, remote_exec};
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, DuplexStream};
+    use tokio::time::{advance, timeout};
+
+    type Peer = BufReader<DuplexStream>;
+
+    async fn attach(session: &str, probes: bool) -> Peer {
+        let (client, device) = tokio::io::duplex(8192);
+        let (read, write) = tokio::io::split(client);
+        let _closed = remote_exec::attach_gateway_worker_stream(
+            session,
+            Some("device".into()),
+            None,
+            read,
+            write,
+            None,
+            probes,
+        )
+        .await;
+        BufReader::new(device)
+    }
+
+    async fn next(peer: &mut Peer) -> Result<Value> {
+        let mut line = String::new();
+        timeout(Duration::from_secs(5), peer.read_line(&mut line)).await??;
+        Ok(serde_json::from_str(&line)?)
+    }
+
+    async fn reply(peer: &mut Peer, call: &Value, output: &str) -> Result<()> {
+        let result = json!({"type":"result", "id":call["id"], "output":output});
+        peer.get_mut()
+            .write_all(format!("{result}\n").as_bytes())
+            .await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn script_admits_default_bash_but_rejects_oversized_calls_before_dispatch() -> Result<()>
+    {
+        let session = "codemode::bash-budget";
+        let registry = registry().await;
+        registry
+            .register("bash".into(), Arc::new(bash::BashTool::new()))
+            .await;
+        let mut peer = attach(session, false).await;
+        // 230s fits in 285s with one write allowance, but not with both.
+        let code = r#"
+            const results = [await tools.bash({command:'default'})];
+            for (const timeout of [230000, 600000]) {
+                try { await tools.bash({command:'never', timeout}); }
+                catch (error) { results.push(error.message); }
+            }
+            results.push(await tools.bash({command:'short', timeout:1000}));
+            return results;
+        "#;
+        let (report, ()) = timeout(Duration::from_secs(5), async {
+            tokio::try_join!(
+                registry.execute("codemode", json!({"code":code}), ctx(session)),
+                async {
+                    for input in [
+                        json!({"command":"default"}),
+                        json!({"command":"short", "timeout":1000}),
+                    ] {
+                        let call = next(&mut peer).await?;
+                        assert_eq!(call["type"], "call");
+                        assert_eq!(call["input"], input);
+                        reply(&mut peer, &call, "received").await?;
+                    }
+                    Ok::<_, anyhow::Error>(())
+                }
+            )
+        })
+        .await??;
+        remote_exec::unregister_session_worker(session).await;
+        assert_eq!(report.output.matches(BASH_NOT_RUN).count(), 2, "{report:?}");
+        assert_eq!(report.output.matches("received").count(), 2);
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn slow_probe_consumes_admission_time_without_dispatching_bash() -> Result<()> {
+        let session = "codemode::bash-probe";
+        let mut peer = attach(session, true).await;
+        advance(Duration::from_secs(6)).await; // force an idle-worker probe
+        let start = Instant::now();
+        let context = ctx(session);
+        let input = json!({"command":"never", "timeout":null});
+        // Only two seconds remain for admission, less than the probe limit.
+        let (result, frames) = tokio::join!(
+            WAIT_DEADLINE.scope(
+                start + Duration::from_secs(182),
+                remote_exec::execute("bash", input, &context)
+            ),
+            async {
+                let probe = next(&mut peer).await?;
+                assert_eq!(probe["type"], "probe_env");
+                let cancel = next(&mut peer).await?;
+                assert_eq!(cancel["type"], "cancel");
+                assert_eq!(cancel["id"], probe["id"]);
+                Ok::<_, anyhow::Error>(())
+            }
+        );
+        frames?;
+        assert!(start.elapsed() < Duration::from_secs(3));
+        let error = result.unwrap_err();
+        assert_eq!(error.to_string(), BASH_NOT_RUN);
+        assert!(!error.is::<remote_exec::UnknownToolOutcome>());
+        remote_exec::unregister_session_worker(session).await;
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn elapsed_script_time_limits_admission_not_an_accepted_receipt() -> Result<()> {
+        let session = "codemode::bash-elapsed";
+        let mut peer = attach(session, false).await;
+        let context = ctx(session);
+        let deadline = Instant::now() + Duration::from_secs(285);
+        advance(Duration::from_secs(223)).await;
+        // 62s remain: insufficient for the default, enough for a 1s command.
+        let error = WAIT_DEADLINE
+            .scope(
+                deadline,
+                remote_exec::execute("bash", json!({"command":"never"}), &context),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error.to_string(), BASH_NOT_RUN);
+        let input = json!({"command":"short", "timeout":1000});
+        let (output, ()) = tokio::try_join!(
+            WAIT_DEADLINE.scope(deadline, remote_exec::execute("bash", input, &context)),
+            async {
+                let call = next(&mut peer).await?;
+                assert_eq!(call["input"]["command"], "short");
+                advance(Duration::from_secs(3)).await;
+                reply(&mut peer, &call, "original receipt").await
+            }
+        )?;
+        assert_eq!(output.output, "original receipt");
+        remote_exec::unregister_session_worker(session).await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn local_bash_has_no_wire_cost_and_other_dispatches_keep_their_policy() -> Result<()> {
+        assert_eq!(bash::foreground_timeout_ms(Some(u64::MAX)), 600_000);
+        let local = bash::BashTool::new();
+        let deadline = Instant::now() + Duration::from_secs(125);
+        let run =
+            |input| WAIT_DEADLINE.scope(deadline, local.execute(input, ctx("codemode-local-bash")));
+        let output = run(json!({"command":"echo local"})).await?;
+        assert!(output.output.contains("local"));
+        let error = run(json!({"command":"echo never", "timeout":u64::MAX}))
+            .await
+            .unwrap_err();
+        assert_eq!(error.to_string(), BASH_NOT_RUN);
+
+        // Without a device these paths still reach ordinary worker admission.
+        let context = ctx("codemode::bash-offline");
+        let dispatch = |name, input| remote_exec::execute(name, input, &context);
+        let ordinary = dispatch("bash", json!({"command":"test", "timeout":u64::MAX}))
+            .await
+            .unwrap_err();
+        assert!(ordinary.to_string().contains("was not run"));
+        for (name, input) in [
+            (
+                "bash",
+                json!({"command":"test", "timeout":600000, "run_in_background":true}),
+            ),
+            ("read", json!({"file_path":"test"})),
+        ] {
+            let error = WAIT_DEADLINE
+                .scope(Instant::now(), dispatch(name, input))
+                .await
+                .unwrap_err();
+            assert_eq!(error.to_string(), ordinary.to_string());
+        }
+        Ok(())
+    }
 }
 
 struct ParallelTool {

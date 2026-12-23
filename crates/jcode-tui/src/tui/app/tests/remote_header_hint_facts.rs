@@ -28,6 +28,17 @@ fn serverless_startup_limits_render_until_the_first_live_report() {
             row.five_hour_ratio = Some(ratio);
             row
         };
+        let weekly_report = |ratio, days, hours| {
+            let reset = chrono::Utc::now()
+                + chrono::TimeDelta::days(days)
+                + chrono::TimeDelta::hours(hours)
+                + chrono::TimeDelta::minutes(30);
+            let mut row = report(ratio);
+            row.secondary_label = Some("7-day".into());
+            row.seven_day_ratio = Some(1.0);
+            row.seven_day_resets_at = Some(reset.to_rfc3339());
+            row
+        };
         let receive = |app: &mut App, openai| {
             // Dropping the runtime also joins the background cache writer.
             let runtime = tokio::runtime::Builder::new_current_thread()
@@ -68,7 +79,7 @@ fn serverless_startup_limits_render_until_the_first_live_report() {
         launch();
         assert!(overview(&app).contains("Loading…"));
         assert!(header(&app).contains("limits pending"));
-        receive(&mut app, vec![report(0.25)]);
+        receive(&mut app, vec![weekly_report(0.25, 2, 14)]);
 
         crate::server::set_socket_path("/unrelated/custom.sock");
         launch();
@@ -87,6 +98,7 @@ fn serverless_startup_limits_render_until_the_first_live_report() {
             pending.contains("75% left") && pending.contains("cached"),
             "{pending}"
         );
+        assert!(pending.contains("0% left · resets in 2d 14h"), "{pending}");
         assert!(!pending.contains("limits pending"));
         let sidebar = overview(&app);
         assert!(
@@ -107,8 +119,14 @@ fn serverless_startup_limits_render_until_the_first_live_report() {
         assert!(overview(&app).contains("Usage limit reached"));
         app.usage_reset.openai_quota_rejected = false;
 
-        receive(&mut app, vec![report(0.6)]);
-        for text in [header(&app), overview(&app)] {
+        receive(&mut app, vec![weekly_report(0.6, 4, 9)]);
+        let live_header = header(&app);
+        assert!(
+            live_header.contains("0% left · resets in 4d 9h"),
+            "{live_header}"
+        );
+        assert!(!live_header.contains("2d 14h"), "{live_header}");
+        for text in [live_header, overview(&app)] {
             assert!(text.contains("40% left"), "{text}");
             assert!(
                 !text.contains("cached") && !text.contains("75% left"),
@@ -583,7 +601,7 @@ fn serverless_live_identity_displays_the_response_not_the_model_pin() {
             event: Box::new(ServerEvent::UpstreamProvider {
                 provider: "openai".into(),
                 model: Some(model.into()),
-                auth_method: None,
+                auth_method: Some(jcode_provider_core::ServingAuth::Oauth),
             }),
         };
         app.handle_server_event(ServerEvent::TurnStarted { identity: turn(3) }, &mut remote);
@@ -719,7 +737,7 @@ fn serverless_live_identity_preserves_control_acks() {
 }
 
 #[test]
-fn serverless_live_identity_survives_catalog_and_new_turn() {
+fn serverless_live_identity_survives_catalog_but_not_new_inference() {
     use crate::protocol::{ServerEvent, TurnIdentity};
     use jcode_provider_core::ResolvedCredential;
     with_temp_jcode_home(|| {
@@ -766,9 +784,6 @@ fn serverless_live_identity_survives_catalog_and_new_turn() {
         for event in [
             history(Some(ResolvedCredential::Oauth), Some("stale"), None),
             history(Some(ResolvedCredential::ApiKey), None, Some("daemon")),
-            ServerEvent::TurnStarted {
-                identity: identity(2),
-            },
         ] {
             app.handle_server_event(event, &mut remote);
             assert_eq!(
@@ -777,8 +792,21 @@ fn serverless_live_identity_survives_catalog_and_new_turn() {
             );
             assert!(app.startup_oauth_account_label().is_none());
         }
+        app.handle_server_event(
+            ServerEvent::TurnStarted {
+                identity: identity(2),
+            },
+            &mut remote,
+        );
+        app.handle_server_event(
+            history(Some(ResolvedCredential::Oauth), Some("stale"), None),
+            &mut remote,
+        );
+        assert_eq!(app.confirmed_serverless_account_key(), None);
+        assert_eq!(app.remote_resolved_credential, None);
+        assert_eq!(app.startup_oauth_account_label(), None);
         app.status_notice = None;
-        app.handle_server_event(update(2, None), &mut remote);
+        assert!(app.handle_server_event(update(2, None), &mut remote));
         assert!(
             app.status_notice.is_none(),
             "same credential is not a new switch"
@@ -789,6 +817,37 @@ fn serverless_live_identity_survives_catalog_and_new_turn() {
             app.confirmed_serverless_account_key().as_deref(),
             Some("openai:work")
         );
+        let mut withdrawal = update(2, None);
+        if let ServerEvent::TurnEvent { event, .. } = &mut withdrawal
+            && let ServerEvent::ModelChanged {
+                resolved_credential,
+                ..
+            } = event.as_mut()
+        {
+            *resolved_credential = None;
+        }
+        app.pending_automatic_failover_request_id = Some(91);
+        app.remote_model_switch_in_flight = true;
+        assert!(app.handle_server_event(withdrawal, &mut remote));
+        assert!(app.remote_model_switch_in_flight);
+        assert_eq!(app.pending_automatic_failover_request_id, Some(91));
+        assert_eq!(app.remote_resolved_credential, None);
+        assert_eq!(app.confirmed_serverless_account_key(), None);
+        assert!(app.handle_server_event(update(2, Some("work")), &mut remote));
+        app.observe_serving_route("openai".into(), "gpt-5.4", None);
+        app.begin_remote_kv_cache_request(App::kv_cache_request_signature(&[], &[], "", ""));
+        assert!(app.serving_route().is_none());
+        assert_eq!(app.startup_oauth_account_label(), None);
+        assert!(app.handle_server_event(update(2, None), &mut remote));
+        app.handle_server_event(
+            ServerEvent::TurnEvent {
+                identity: identity(2),
+                event: Box::new(ServerEvent::RetryRollback { attempt: 2, max: 3 }),
+            },
+            &mut remote,
+        );
+        assert_eq!(app.remote_resolved_credential, None);
+        assert_eq!(app.confirmed_serverless_account_key(), None);
         assert!(app.session.route_api_method.is_none());
     });
 }

@@ -29,14 +29,65 @@ use tokio::sync::{Mutex, RwLock, broadcast, mpsc};
 
 use super::SessionAgents;
 
+#[path = "hosted_reopen.rs"]
+mod hosted_reopen;
+pub(super) use hosted_reopen::{
+    PendingCheck, acknowledge_hosted_turn, idle_recovery, recovery_notice,
+};
+
 type ChannelSubscriptions = Arc<RwLock<HashMap<String, HashMap<String, HashSet<String>>>>>;
 const RELOAD_RESTORE_MARKER_MAX_AGE: Duration = Duration::from_secs(60);
 
-pub(super) fn pending_at_reload(id: &str, last: Option<&crate::session::StoredMessage>) -> bool {
-    let Some(m) = last else { return false };
+/// A failed live turn ends with a display-only error, not a provider message.
+/// An idle reload must not treat that user row as permission to try again,
+/// including after a later system notice acknowledging an account change.
+pub(super) fn failed_user_tail(session: &crate::session::Session) -> bool {
+    let Some(message) = session.messages.last() else {
+        return false;
+    };
+    if message.role != crate::message::Role::User || message.has_context_display_role() {
+        return false;
+    }
+    let Some(sent) = message.timestamp else {
+        return false;
+    };
+    // Tool results also have the user role. A plain tool tail can need a
+    // continuation, but not when the gateway explicitly stopped after work.
+    let tool_tail = message
+        .content
+        .iter()
+        .any(|block| matches!(block, ContentBlock::ToolResult { .. }));
+    session.replay_events.iter().rev().any(|event| {
+        event.timestamp >= sent
+            && matches!(&event.kind,
+                crate::session::StoredReplayEventKind::DisplayMessage { role, title: None, content }
+                    if role == "error" && (!tool_tail || crate::network_retry::committed_hosted_quota_error(content)))
+    })
+}
+
+pub(super) fn pending_at_reload(id: &str, session: &crate::session::Session) -> bool {
+    let Some(m) = session.messages.last() else {
+        return false;
+    };
     match m.role {
         crate::message::Role::User => {
-            !m.has_context_display_role() && !super::runtime_upgrade::checkpointed_user_tail(id, m)
+            if m.has_context_display_role() || super::runtime_upgrade::checkpointed_user_tail(id, m)
+            {
+                return false;
+            }
+            // Older relays saved the input but not the quota rejection. An
+            // Active snapshot alone is not evidence of interrupted work, nor
+            // is the shared runtime marker of a different running daemon.
+            !crate::mobile_sync::pinned_hosted_subscription(session)
+                || crate::server::recent_reload_state(RELOAD_RESTORE_MARKER_MAX_AGE).is_some_and(
+                    |state| {
+                        state.pid == std::process::id()
+                            && matches!(
+                                state.phase,
+                                super::ReloadPhase::Starting | super::ReloadPhase::SocketReady
+                            )
+                    },
+                )
         }
         // A tool request at the tail never persisted its result.
         crate::message::Role::Assistant => m
@@ -73,8 +124,11 @@ pub(super) fn restored_session_was_interrupted(
     previous_status: &crate::session::SessionStatus,
     agent: &Agent,
 ) -> bool {
+    if failed_user_tail(agent.session_for_history()) {
+        return false;
+    }
     let last_is_reload_interrupted = session_was_interrupted_by_reload(agent);
-    let pending_turn = pending_at_reload(session_id, agent.messages().last());
+    let pending_turn = pending_at_reload(session_id, agent.session_for_history());
     let closed_pending_turn_during_reload =
         matches!(previous_status, crate::session::SessionStatus::Closed)
             && pending_turn
@@ -120,6 +174,16 @@ pub(super) fn persist_new_execution_session(agent: &mut Agent) -> Result<()> {
         super::run_blocking_io(|| agent.persist_session_now())?;
     }
     Ok(())
+}
+
+// Retire the old SDK owner before publishing the new session to this client.
+// Once History or Done is visible, a peer can immediately start a turn on
+// the old session. It must not enqueue callbacks to the switched connection.
+fn switch_client_session(current: &mut String, connection: &str, target: &str) {
+    if current != target {
+        drop(crate::tool::sdk::ConnectionGuard(connection.to_owned()));
+        target.clone_into(current);
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -344,7 +408,7 @@ pub(super) async fn handle_clear_session(
     )
     .await;
 
-    *client_session_id = new_id.clone();
+    switch_client_session(client_session_id, client_connection_id, &new_id);
     {
         let mut connections = client_connections.write().await;
         if let Some(info) = connections.get_mut(client_connection_id) {
@@ -1027,11 +1091,12 @@ pub(super) async fn handle_reload(
     }
 
     let request_id = crate::id::new_id("reload");
-    // Even automatic TUI updates use force=true. Force bypasses the version
-    // check, not the requirement to keep a hosted turn's relay alive.
+    // Even a forced hosted reload must wait for idle admission. Starting
+    // rejects new turns and implies an interruption to recovery, so only
+    // await_reload_signal can publish it on a hosted daemon.
     let hosted = super::reload::hosted_daemon();
-    let deferred = super::reload::hosted_turn_running();
-    if !deferred {
+    let deferred = super::reload::hosted_reload_busy();
+    if !hosted {
         mark_remote_reload_started(&request_id);
     }
 
@@ -1052,7 +1117,7 @@ pub(super) async fn handle_reload(
     let notice = if deferred {
         Some(ServerEvent::ReloadProgress {
             step: "deferred".into(),
-            message: "A hosted turn is running. The server will reload when idle.".into(),
+            message: "The hosted server is busy. It will reload when idle.".into(),
             success: None,
             output: None,
         })
@@ -1205,6 +1270,10 @@ async fn remove_detached_source_if_unclaimed(
     owns_source
 }
 
+pub(super) fn not_live_message(session_id: &str) -> String {
+    format!("Unknown session '{session_id}': not live on this server")
+}
+
 /// Atomically reserves an existing live target for this connection.
 ///
 /// Reserving under the connection write lock prevents another connection's
@@ -1229,10 +1298,18 @@ async fn claim_live_target_agent(
     Some(target)
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum ResumeTarget {
+    Normal,
+    LiveOnly,
+    RelayHandoff { digest: [u8; 32], selfdev: bool },
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn handle_resume_session(
     id: u64,
     session_id: String,
+    target: ResumeTarget,
     working_dir_override: Option<&str>,
     client_instance_id: Option<&str>,
     client_has_local_history: bool,
@@ -1298,16 +1375,42 @@ pub(super) async fn handle_resume_session(
     // Migration may replace the transcript on disk, but not runtime ownership.
     // Refresh the canonical idle owner in place instead of restoring a second
     // Agent into this connection's temporary placeholder.
-    resume_guard.refresh_stale(working_dir_override).await?;
-    let live_target_agent = claim_live_target_agent(
-        &session_id,
-        client_connection_id,
-        incoming_client_instance_id.as_deref(),
-        agent,
-        sessions,
-        client_connections,
-    )
-    .await;
+    let live_target_agent = if matches!(target, ResumeTarget::RelayHandoff { .. }) {
+        // Even refreshing an idle owner can save state. A guarded handoff
+        // must go through the vacant-slot check or fail, never attach it.
+        anyhow::ensure!(
+            !allow_session_takeover,
+            crate::serverless_client::UNVERIFIED
+        );
+        None
+    } else {
+        resume_guard.refresh_stale(working_dir_override).await?;
+        claim_live_target_agent(
+            &session_id,
+            client_connection_id,
+            incoming_client_instance_id.as_deref(),
+            agent,
+            sessions,
+            client_connections,
+        )
+        .await
+    };
+
+    // The target can disappear after cwd resolution. Only the claim under
+    // the connection lock authorizes a live-only attach, never a saved file.
+    if matches!(target, ResumeTarget::LiveOnly) && live_target_agent.is_none() {
+        drop(resume_guard);
+        super::client_writer::write_direct_event(
+            writer,
+            &ServerEvent::Error {
+                id,
+                message: not_live_message(&session_id),
+                retry_after_secs: None,
+            },
+        )
+        .await?;
+        return Ok(Arc::clone(agent));
+    }
 
     if let Some(live_target_agent) = live_target_agent.as_ref() {
         drop(resume_guard);
@@ -1456,8 +1559,9 @@ pub(super) async fn handle_resume_session(
             registry.register_selfdev_tools().await;
         }
 
-        *client_session_id = session_id.clone();
+        switch_client_session(client_session_id, client_connection_id, &session_id);
 
+        let hosted = hosted_reopen::Reopen::start(live_target_agent, false).await;
         send_resume_todos(&session_id, writer).await?;
         handle_get_history(
             id,
@@ -1472,11 +1576,19 @@ pub(super) async fn handle_resume_session(
             server_name,
             server_icon,
             None,
+            super::client_state::HistoryPayloadMode::Full,
             supports_pdf_panels,
             supports_turn_identity,
             history_base,
         )
         .await?;
+        hosted.after_history(
+            &session_id,
+            live_target_agent,
+            sessions,
+            swarm_members,
+            client_event_tx,
+        );
         let _ = client_event_tx.send(ServerEvent::Done { id });
         // Resolve project-local MCP config against the resumed session's
         // working dir, not the server process cwd (issue #420).
@@ -1665,9 +1777,18 @@ pub(super) async fn handle_resume_session(
         "[TIMING] resume pre-restore: session={}, pre_lock={}ms",
         session_id, pre_lock_ms
     ));
-    let restored = resume_guard
-        .restore_new(detached, working_dir_override, *client_selfdev)
-        .await;
+    let restored = match target {
+        ResumeTarget::RelayHandoff { digest, selfdev } => {
+            resume_guard
+                .restore_relay(detached, working_dir_override, digest, selfdev)
+                .await
+        }
+        _ => {
+            resume_guard
+                .restore_new(detached, working_dir_override, *client_selfdev)
+                .await
+        }
+    };
     let (restored_agent, result, is_canary, restore_lease) = match restored {
         Ok((restored_agent, previous, canary, lease)) => {
             (restored_agent, Ok(previous), canary, Some(lease))
@@ -1718,7 +1839,7 @@ pub(super) async fn handle_resume_session(
                 )
             };
             let old_session_id = client_session_id.clone();
-            *client_session_id = session_id.clone();
+            switch_client_session(client_session_id, client_connection_id, &session_id);
             let attach_start = Instant::now();
             let mut attach_laps: Vec<(&'static str, u128)> = Vec::new();
             let mut attach_lap = Instant::now();
@@ -1920,6 +2041,7 @@ pub(super) async fn handle_resume_session(
                 ));
             }
             let pre_history_ms = resume_start.elapsed().as_millis();
+            let hosted = hosted_reopen::Reopen::start(agent, was_interrupted).await;
             let history_result = async {
                 send_resume_todos(&session_id, writer).await?;
                 handle_get_history(
@@ -1935,6 +2057,7 @@ pub(super) async fn handle_resume_session(
                     server_name,
                     server_icon,
                     Some(was_interrupted),
+                    super::client_state::HistoryPayloadMode::Full,
                     supports_pdf_panels,
                     supports_turn_identity,
                     history_base,
@@ -1950,6 +2073,7 @@ pub(super) async fn handle_resume_session(
                 super::run_blocking_io(|| guard.persist_restored_session());
             });
             history_result?;
+            hosted.after_history(&session_id, agent, sessions, swarm_members, client_event_tx);
             let history_sent_ms = resume_start.elapsed().as_millis();
             let _ = client_event_tx.send(ServerEvent::Done { id });
             // Re-send the swarm plan AFTER the History payload: the client
@@ -2004,14 +2128,28 @@ pub(super) async fn handle_resume_session(
             );
         }
         Err(error) => {
-            let _ = client_event_tx.send(ServerEvent::Error {
-                id,
-                message: format!(
-                    "Failed to restore session: {}",
-                    crate::util::format_error_chain(&error)
-                ),
-                retry_after_secs: None,
-            });
+            if matches!(target, ResumeTarget::RelayHandoff { .. }) {
+                // The provisional connection closes immediately, before the
+                // ordinary event writer would necessarily drain its queue.
+                super::client_writer::write_direct_event(
+                    writer,
+                    &ServerEvent::Error {
+                        id,
+                        message: crate::serverless_client::UNVERIFIED.to_owned(),
+                        retry_after_secs: None,
+                    },
+                )
+                .await?;
+            } else {
+                let _ = client_event_tx.send(ServerEvent::Error {
+                    id,
+                    message: format!(
+                        "Failed to restore session: {}",
+                        crate::util::format_error_chain(&error)
+                    ),
+                    retry_after_secs: None,
+                });
+            }
             crate::logging::event_warn(
                 "SESSION_LIFECYCLE",
                 vec![

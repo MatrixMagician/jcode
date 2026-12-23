@@ -17,21 +17,39 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 
+mod admin_session;
 mod cancellation;
 mod client_identity;
+pub mod client_view;
+mod continuity;
 mod disk;
+mod environments;
+pub use environments::{EnvironmentActivity, ExecutionTarget, ExecutionWork};
 pub mod handoff;
 mod hardware;
 pub use hardware::TenantHardwareSnapshot;
 mod idle;
 mod inventory;
 mod metrics;
+mod mobile;
+mod mobile_device;
+mod mobile_http;
+pub use mobile_device::{
+    MOBILE_DEVICE_PATH, MOBILE_DEVICE_PROTOCOL, MOBILE_SHARE_HEADER, MobileDevice,
+    MobileDeviceHandler, valid_device_name, valid_mobile_id,
+};
+pub use mobile_http::MobileWorkspace;
 mod onboarding;
 pub mod oplog;
 pub use onboarding::{
     ExperienceFeedback, OnboardingEvent, TenantOnboardingSnapshot, submit_feedback,
 };
+mod response_usage;
 mod serving;
+mod session_cost;
+pub use response_usage::{RESPONSE_USAGE_HEADER, ResponseUsage, SESSION_API_COST_HEADER};
+pub use session_cost::live_api_cost_reporter;
+mod session_file;
 pub mod session_index;
 mod session_usage;
 pub use serving::{live_serving_reporter, report_live_served_account, valid_served_model};
@@ -44,6 +62,8 @@ pub use turns::VaultRouteError;
 mod usage;
 mod vault_exchange;
 mod vault_routes;
+mod worker;
+use admin_session::{admin_awaiting_admission, admin_session_path};
 pub use cancellation::{
     InterleaveRequest, LiveInterleaves, LiveTurnEvent, LiveTurnProgress, LiveVaultSync,
     live_event_reporter, live_execution_reporter, live_interleave_receiver, live_interleave_taker,
@@ -63,9 +83,8 @@ pub use usage::{TenantEntitlementSnapshot, set_verified_account, set_verified_al
 pub use vault_routes::{LiveVaultRoutes, account_oauth_mode};
 
 pub const WORKER_UPGRADE_PROTOCOL: &str = "jcode-exec-worker";
-/// Lifetime of gateway-minted Auth Proxy grants used while executing a turn.
-/// Long agentic turns must not outlive their credential lookups.
-const INTERNAL_TURN_GRANT_TTL_SECS: u64 = 24 * 3600;
+/// Fixed request and legacy boot grant. Metered BYOK lookups use short grants.
+const FIXED_PROXY_GRANT_TTL_SECS: u64 = 24 * 3600;
 pub const WORKDIR_HEADER: &str = "x-jcode-workdir";
 /// Name of the execution environment a worker provides (e.g. laptop hostname).
 pub const ENV_NAME_HEADER: &str = "x-jcode-env";
@@ -77,31 +96,15 @@ const MAX_HEADER_LINES: usize = 64;
 const REQUEST_READ_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_TURNS_PER_MINUTE: usize = 60;
 
-/// Resolves `<tenant>/<session>` to a saved gateway session file, rejecting traversal.
-fn admin_session_path(storage_root: &std::path::Path, rest: &str) -> Option<std::path::PathBuf> {
-    let (tenant, session) = rest.split_once('/')?;
-    let ok = |v: &str| {
-        !v.is_empty()
-            && v.len() <= 128
-            && v.bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-    };
-    (ok(tenant) && ok(session)).then(|| {
-        storage_root
-            .join("tenants")
-            .join(tenant)
-            .join("sessions")
-            .join(format!("{session}.json"))
-    })
-}
-
 /// Saved transcripts are only written when a turn completes. Merge the turn
 /// checkpoint so sessions whose first (or latest) turn is still running, or
 /// died mid-turn, still show their conversation including the pending prompt.
 fn admin_transcript_view(
+    (tenant, session): (&str, &str),
     transcript: Option<Vec<u8>>,
     checkpoint: Option<Vec<u8>>,
     progress: Option<LiveTurnProgress>,
+    view: Option<client_view::ClientView>,
 ) -> Option<Vec<u8>> {
     let checkpoint: Option<serde_json::Value> =
         checkpoint.and_then(|b| serde_json::from_slice(&b).ok());
@@ -113,12 +116,32 @@ fn admin_transcript_view(
     let pending = checkpoint
         .as_ref()
         .filter(|_| unfinished || transcript.is_none());
-    let Some(cp) = pending else {
-        return transcript;
-    };
     let mut saved: serde_json::Value = match &transcript {
         Some(bytes) => serde_json::from_slice(bytes).ok()?,
         None => serde_json::json!({ "turns": [] }),
+    };
+    if let Some(obj) = saved.as_object_mut() {
+        session_file::remove_receipts(obj);
+        // A user-supplied session file cannot stand in for a client report.
+        obj.remove("client_view");
+        if let Some(view) = &view {
+            obj.insert("client_view".into(), serde_json::to_value(view).ok()?);
+        }
+        let awaiting_admission =
+            pending.is_some_and(|cp| admin_awaiting_admission(tenant, session, cp));
+        // Saved transcripts can be uploaded by clients. Never trust queue fields there.
+        obj.remove("pending_dispatch");
+        obj.remove("pending_turn_id");
+        obj.insert("awaiting_admission".into(), awaiting_admission.into());
+    }
+    let encode = |mut view| {
+        session_index::redact_replay(&mut view);
+        serde_json::to_vec(&view).ok()
+    };
+    let Some(cp) = pending else {
+        return (transcript.is_some() || view.is_some())
+            .then(|| encode(saved))
+            .flatten();
     };
     let prompt = cp["prompt"].as_str().unwrap_or_default();
     let mut history = cp["context"]["history"]
@@ -141,7 +164,9 @@ fn admin_transcript_view(
         message => history.push(message.clone()),
     }
     if history.is_empty() {
-        return transcript;
+        return (transcript.is_some() || view.is_some())
+            .then(|| encode(saved))
+            .flatten();
     }
     // The viewer prefers `context.history`; drop the stale one so the merged
     // relay history (which includes the pending turn) is shown.
@@ -149,11 +174,11 @@ fn admin_transcript_view(
         obj.remove("context");
         obj.insert("relay_history".into(), serde_json::Value::Array(history));
         obj.insert("in_flight".into(), unfinished.into());
-        // An abandoned checkpoint still has a prompt, but no running agent.
+        // Only this generation's registry can supply live progress.
         obj.insert("live_progress".into(), serde_json::json!(progress));
         obj.insert("turn_started_at".into(), cp["updated_at_unix_s"].clone());
     }
-    serde_json::to_vec(&saved).ok()
+    encode(saved)
 }
 
 fn ct_eq(a: &[u8], b: &[u8]) -> bool {
@@ -173,9 +198,8 @@ pub const CLIENT_VERSION_HEADER: &str = "x-jcode-client-version";
 pub const CLIENT_ENV_HEADER: &str = "x-jcode-client-env";
 use client_identity::{CLIENT_OS_HEADER, client_env, client_os, client_version};
 pub const TURN_ID_HEADER: &str = "x-jcode-turn-id";
-/// Set by a client that has no turn of its own in flight for the session, so
-/// any turn the gateway still runs for it is orphaned (e.g. the client's local
-/// server reloaded mid-turn) and may be cancelled in favor of this one.
+/// UUID of the exact turn left behind by a crashed client. Legacy clients sent
+/// `1` whenever their own process was idle, even if another window was live.
 pub const SUPERSEDE_STALE_TURN_HEADER: &str = "x-jcode-supersede-stale-turn";
 /// Client opt-in for a `text/event-stream` turn response: live text and token
 /// events, then one terminal `done` or `error` event. Older gateways ignore it
@@ -184,19 +208,23 @@ pub const STREAM_TURN_HEADER: &str = "x-jcode-stream-turn";
 /// Older /result clients reject unknown receipt fields. Only a value of `1`
 /// opts this read into serving-model metadata. POST and /progress are additive.
 pub const SERVING_MODEL_HEADER: &str = "x-jcode-serving-model";
+/// Native recovery: a passive worker proof or an already delivered SSE prefix.
+/// Older gateways ignore this request and return the full snapshot.
+pub const PROGRESS_FROM_HEADER: &str = "x-jcode-progress-from";
 
 mod capabilities;
 pub use capabilities::{
-    CAP_ACCOUNT_ROUTING_V1, CAP_EXACT_ROUTE_V1, CAP_EXEC_WORKER_V1, CAP_IDLE_CLOSE_V1,
-    CAP_JARVIS_V1, CAP_LIVE_OAUTH_V1, CAP_LIVE_VAULT_ROUTES_V1, CAP_OUTPUT_CHUNK_V1,
-    CAP_PROBE_ENV_V1, CAP_RUN_HOOK_V1, CAP_TURN_CANCEL_V1, CAP_TURN_CONTEXT_V1,
+    CAP_ACCOUNT_ROUTING_V1, CAP_ENV_SANDBOX_V1, CAP_EXACT_ROUTE_V1, CAP_EXEC_WORKER_V1,
+    CAP_IDLE_CLOSE_V1, CAP_JARVIS_V1, CAP_LIVE_OAUTH_V1, CAP_LIVE_VAULT_ROUTES_V1,
+    CAP_MOBILE_CLOUD_V1, CAP_MOBILE_DEVICE_V1, CAP_NATIVE_CONTINUITY_V1, CAP_OUTPUT_CHUNK_V1,
+    CAP_PROBE_ENV_V1, CAP_RUN_HOOK_V1, CAP_TOOL_SCOPE_V1, CAP_TURN_CANCEL_V1, CAP_TURN_CONTEXT_V1,
     CAP_TURN_CONTROLS_V1, CAP_TURN_PROGRESS_V1, CAP_TURN_RECOVERY_V1, CAP_TURN_STREAM_V1,
     CAP_TURNS_V1, CAP_VIDEO_INPUT_V1, CAP_WORKER_CALLBACKS_V1, CAP_WORKER_INFERENCE_V1,
     HOSTED_NO_REPLAY, SERVER_SUPPORTED_CAPABILITIES, check_capabilities,
 };
 
 mod turn_types;
-pub use turn_types::{JarvisMode, TurnContext, TurnRequest, TurnResult, TurnRoute};
+pub use turn_types::{JarvisMode, ToolScope, TurnContext, TurnRequest, TurnResult, TurnRoute};
 
 /// Acquire executor resources after session admission but before charging usage.
 /// The returned guard stays alive until execution completes or is cancelled.
@@ -219,6 +247,8 @@ pub type TurnExecutor = Arc<
         + Sync,
 >;
 
+/// The final argument is this connection's explicit `probe_env.v1` offer.
+/// Do not infer it from a turn's capabilities or a previous connection.
 pub type WorkerAttachHandler = Arc<
     dyn Fn(
             TenantContext,
@@ -227,6 +257,7 @@ pub type WorkerAttachHandler = Arc<
             Option<String>,
             Option<String>,
             Option<String>,
+            bool,
         ) -> Pin<Box<dyn Future<Output = ()> + Send>>
         + Send
         + Sync,
@@ -293,10 +324,14 @@ impl AuthExchangeRequest {
 
 #[derive(Clone, Default)]
 pub struct GatewayHandlers {
+    /// Discover provider-default models only for slots reported by this tenant's vault.
+    pub mobile_models: Option<fn(&[String]) -> Vec<jcode_harness_api::ModelRouteInfo>>,
     pub turn_admission: Option<TurnAdmission>,
     pub turn_executor: Option<TurnExecutor>,
     pub worker_attach: Option<WorkerAttachHandler>,
-    /// Verifies a Jcode account token and returns the canonical `TenantId` for `POST /v1/auth/exchange`.
+    /// Deliberate laptop shares, never regular session workers.
+    pub mobile_device: Option<MobileDeviceHandler>,
+    /// Verifies a Jcode account token for grant exchange and live sandbox access.
     pub account_verifier: Option<AccountVerifier>,
     /// Triggered by authenticated `POST /v1/admin/reload` (e.g. from a GitHub Release webhook).
     pub reload_handler: Option<ReloadHandler>,
@@ -377,14 +412,20 @@ impl ServerlessGateway {
             Vec::new()
         };
         let mut initial_metrics = GatewayMetrics::new(proxy_endpoint.clone(), storage_root.clone());
+        #[cfg(target_os = "linux")]
+        if !recovery_enabled(recover.as_deref()) && addr.ip() == std::net::Ipv4Addr::LOCALHOST {
+            initial_metrics.phone_peers = continuity::phone::Peers::configured(
+                operator_setting("JCODE_SERVERLESS_PHONE_PEERS")?.as_deref(),
+                addr.port(),
+            )?;
+        }
         let idle = idle::Policy::parse(operator_setting("JCODE_SERVERLESS_IDLE_CLOSE_SECS")?)?;
         if !cfg!(test) {
             initial_metrics.session_usage.start_release_refresh();
         }
-        handlers.turn_executor = handlers
-            .turn_executor
-            .take()
-            .map(|executor| initial_metrics.hardware.wrap(executor));
+        handlers.turn_executor = handlers.turn_executor.take().map(|executor| {
+            TenantContext::with_turn_grants(initial_metrics.hardware.wrap(executor), signer.clone())
+        });
         initial_metrics.idle = idle.clone();
         let metrics = Arc::new(StdMutex::new(initial_metrics));
 
@@ -400,6 +441,11 @@ impl ServerlessGateway {
             let admission = handlers.turn_admission.clone();
             tokio::spawn(async move {
                 for cp in recovered {
+                    // Never bootstrap a proxy grant from a request field. The
+                    // saved proof is checked again under the session lease.
+                    let Some(grant_provider) = cp.grant_provider.as_deref() else {
+                        continue;
+                    };
                     let tid = match TenantId::remote(&cp.tenant_id) {
                         Ok(tid) => tid,
                         Err(error) => {
@@ -414,8 +460,8 @@ impl ServerlessGateway {
                         &storage_root_bg,
                         proxy_endpoint_bg.clone(),
                         &signer_bg,
-                        &cp.provider,
-                        INTERNAL_TURN_GRANT_TTL_SECS,
+                        grant_provider,
+                        FIXED_PROXY_GRANT_TTL_SECS,
                     ) {
                         Ok(ctx) => ctx,
                         Err(error) => {
@@ -426,7 +472,7 @@ impl ServerlessGateway {
                         }
                     };
                     let _turn = idle.track(ctx.tenant_id().as_key(), &cp.session_id, true);
-                    match turns::resume_checkpoint(
+                    if let Err(error) = turns::resume_checkpoint(
                         ctx,
                         cp,
                         &executor,
@@ -435,14 +481,9 @@ impl ServerlessGateway {
                     )
                     .await
                     {
-                        Ok(turn) => recovery_metrics
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .session_usage
-                            .record(turn),
-                        Err(error) => crate::gateway::oplog::log(format!(
+                        crate::gateway::oplog::log(format!(
                             "gateway checkpoint recovery failed: {error:#}"
-                        )),
+                        ));
                     }
                 }
             });
@@ -528,6 +569,8 @@ async fn handle_request(
     let path = parts.next().unwrap_or("");
 
     let mut grant_token: Option<String> = None;
+    let mut turn_account = None;
+    let mut device_headers = mobile_device::Headers::default();
     let mut admin_token_hdr: Option<String> = None;
     let mut upgrade_proto: Option<String> = None;
     let mut workdir_header: Option<String> = None;
@@ -540,10 +583,11 @@ async fn handle_request(
     let mut saw_client_os = false;
     let mut saw_client_version = false;
     let mut turn_id_header: Option<String> = None;
-    let mut supersede_stale_turn = false;
+    let mut supersede_stale_turn = None;
     let mut stream_turn = false;
-    let mut serving_model = false;
+    let mut receipts = response_usage::ReceiptHeaders::default();
     let mut migration = handoff::Headers::default();
+    let mut viewer = continuity::Viewer::default();
     let mut content_length: usize = 0;
     let mut header_count: usize = 0;
     loop {
@@ -577,7 +621,56 @@ async fn handle_request(
         if let Some((k, v)) = line.split_once(':') {
             let key = k.trim().to_ascii_lowercase();
             let val = v.trim();
-            if key == GRANT_HEADER {
+            if path == MOBILE_DEVICE_PATH && !device_headers.record(&key, val) {
+                return respond(
+                    &mut stream,
+                    "400 Bad Request",
+                    "text/plain",
+                    b"invalid device headers",
+                )
+                .await;
+            }
+            if key == "authorization" {
+                if method != "POST"
+                    || !(path == MOBILE_DEVICE_PATH
+                        || matches!(path, "/v1/mobile/turn" | "/v1/mobile/native-turn")
+                        || (path.starts_with("/v1/sessions/")
+                            && (path.ends_with("/turn") || path.ends_with("/scoped-turn"))))
+                {
+                    return respond(
+                        &mut stream,
+                        "400 Bad Request",
+                        "text/plain",
+                        b"unexpected authorization",
+                    )
+                    .await;
+                }
+                let Some(value) = val.strip_prefix("Bearer ").filter(|s| {
+                    turn_account.is_none()
+                        && !s.is_empty()
+                        && s.len() <= 4096
+                        && s.bytes().all(|b| b.is_ascii_graphic())
+                }) else {
+                    return respond(
+                        &mut stream,
+                        "400 Bad Request",
+                        "text/plain",
+                        b"invalid authorization",
+                    )
+                    .await;
+                };
+                turn_account = Some(SecretString::new(value));
+            } else if key.starts_with("x-jcode-continuity-") || key == "x-jcode-phone-local" {
+                if !viewer.record(&key, val) {
+                    return respond(
+                        &mut stream,
+                        "400 Bad Request",
+                        "text/plain",
+                        b"invalid continuity header",
+                    )
+                    .await;
+                }
+            } else if key == GRANT_HEADER {
                 grant_token = Some(val.to_string());
             } else if key == ADMIN_TOKEN_HEADER {
                 admin_token_hdr = Some(val.to_string());
@@ -625,17 +718,44 @@ async fn handle_request(
             } else if key == "x-jcode-resume" {
                 migration.resume = Some(val.to_owned());
             } else if key == TURN_ID_HEADER {
+                if turn_id_header.is_some() {
+                    return respond(
+                        &mut stream,
+                        "400 Bad Request",
+                        "text/plain",
+                        b"duplicate turn id",
+                    )
+                    .await;
+                }
                 turn_id_header = Some(val.to_string());
             } else if key == SUPERSEDE_STALE_TURN_HEADER {
-                supersede_stale_turn = val == "1";
+                supersede_stale_turn = Some(val.to_owned());
             } else if key == STREAM_TURN_HEADER {
                 stream_turn = val == "1";
+            } else if key == PROGRESS_FROM_HEADER {
+                receipts.set_progress_read(val);
             } else if key == SERVING_MODEL_HEADER {
-                serving_model = val == "1";
+                receipts.serving_model = val == "1";
+            } else if key == "x-jcode-execution-environments" {
+                receipts.set_execution_environments(val);
+            } else if key == RESPONSE_USAGE_HEADER {
+                receipts.set_response_usage(val);
+            } else if key == SESSION_API_COST_HEADER {
+                receipts.set_session_api_cost(val);
             } else if key == "content-length" {
                 content_length = val.parse().unwrap_or(0);
             }
         }
+    }
+    if path.starts_with("/v1/client-view/") && content_length > client_view::MAX_BYTES {
+        drop(reader);
+        return respond(
+            &mut stream,
+            "413 Payload Too Large",
+            "text/plain",
+            b"client view too large",
+        )
+        .await;
     }
     if content_length > MAX_BODY_BYTES {
         drop(reader);
@@ -665,9 +785,23 @@ async fn handle_request(
     drop(reader);
 
     if method == "GET" && path == "/health" {
+        let sandbox = handlers.turn_executor.is_some() && handlers.account_verifier.is_some();
+        let capabilities = SERVER_SUPPORTED_CAPABILITIES
+            .iter()
+            .filter(|&&cap| match cap {
+                CAP_ENV_SANDBOX_V1 => sandbox,
+                CAP_MOBILE_DEVICE_V1 => {
+                    sandbox && handlers.mobile_models.is_some() && handlers.mobile_device.is_some()
+                }
+                CAP_MOBILE_CLOUD_V1 | CAP_NATIVE_CONTINUITY_V1 => {
+                    sandbox && handlers.mobile_models.is_some()
+                }
+                _ => true,
+            })
+            .collect::<Vec<_>>();
         let body = serde_json::json!({
             "ok": true,
-            "capabilities": SERVER_SUPPORTED_CAPABILITIES,
+            "capabilities": capabilities,
         })
         .to_string();
         return respond(&mut stream, "200 OK", "application/json", body.as_bytes()).await;
@@ -717,7 +851,7 @@ async fn handle_request(
             )
             .await;
         }
-        let Some(file) = admin_session_path(&storage_root, rest) else {
+        let Some((tenant, session, file)) = admin_session_path(&storage_root, rest) else {
             return respond(
                 &mut stream,
                 "400 Bad Request",
@@ -734,25 +868,9 @@ async fn handle_request(
                 .unwrap_or_else(|e| e.into_inner())
                 .cancellations,
         );
-        let progress = rest
-            .split_once('/')
-            .and_then(|(tenant, session)| registry.admin_progress(tenant, session));
-        let checkpoint = tokio::fs::read(file.with_extension("checkpoint.json"))
-            .await
-            .ok();
-        let transcript = tokio::fs::read(&file).await.ok();
-        return match admin_transcript_view(transcript, checkpoint, progress) {
-            Some(body) => respond(&mut stream, "200 OK", "application/json", &body).await,
-            None => {
-                respond(
-                    &mut stream,
-                    "404 Not Found",
-                    "text/plain",
-                    b"no saved transcript",
-                )
-                .await
-            }
-        };
+        let progress = registry.admin_progress(tenant, session);
+        return admin_session::serve(&mut stream, storage_root, file, tenant, session, progress)
+            .await;
     }
 
     // Per-session turn ledger: requested vs served model, account, outcome.
@@ -1204,17 +1322,37 @@ async fn handle_request(
         .unwrap_or_else(|e| e.into_inner())
         .tenants_seen
         .insert(tenant_id.as_key().to_string());
-    // The client grant only proves who is calling. Turns can outlive it (the
-    // client renews only when under a minute remains), so mid-turn Auth Proxy
-    // calls used to fail with 403. Mint a gateway-internal grant that covers
-    // the whole turn. It never leaves this host.
-    let Ok(ctx) = TenantContext::hosted(
+    if path == MOBILE_DEVICE_PATH {
+        if method != "POST" || grant_provider != "worker" {
+            return respond(
+                &mut stream,
+                "403 Forbidden",
+                "text/plain",
+                b"device grant required",
+            )
+            .await;
+        }
+        drop(token);
+        return device_headers
+            .upgrade(
+                stream,
+                tenant_id,
+                turn_account,
+                grant_expires,
+                handlers,
+                metrics,
+            )
+            .await;
+    }
+    // This fixed grant serves ordinary requests, not the lifetime of a turn.
+    // Only the metered executor can renew the authenticated grant's exact scope.
+    let Ok(mut ctx) = TenantContext::hosted(
         tenant_id,
         &storage_root,
         proxy_endpoint,
         &signer,
         &grant_provider,
-        INTERNAL_TURN_GRANT_TTL_SECS,
+        FIXED_PROXY_GRANT_TTL_SECS,
     ) else {
         return respond(
             &mut stream,
@@ -1224,6 +1362,59 @@ async fn handle_request(
         )
         .await;
     };
+    ctx.grant_provider = Some(grant_provider.clone());
+
+    if method == "POST"
+        && matches!(
+            path,
+            "/v1/mobile/cloud" | "/v1/mobile/turn" | "/v1/mobile/native-turn"
+        )
+    {
+        let native = path == "/v1/mobile/native-turn";
+        if native
+            && (stream_turn
+                || migration.enabled
+                || migration.resume.is_some()
+                || supersede_stale_turn.is_some()
+                || viewer.revision.is_some()
+                || !capabilities_header.as_deref().is_some_and(|raw| {
+                    raw.split(',')
+                        .any(|cap| cap.trim() == CAP_NATIVE_CONTINUITY_V1)
+                }))
+        {
+            return respond(
+                &mut stream,
+                "400 Bad Request",
+                "text/plain",
+                b"invalid native submission headers",
+            )
+            .await;
+        }
+        return mobile_http::handle(
+            &mut stream,
+            &ctx,
+            &grant_provider,
+            &body,
+            handlers,
+            metrics,
+            (path != "/v1/mobile/cloud").then_some(mobile_http::Submission {
+                native,
+                account: turn_account,
+                inline_html: mobile_http::inline_html_requested(capabilities_header.as_deref()),
+                turn_id: turn_id_header,
+                stream: stream_turn,
+                client_version: version_header,
+                client_os: os_header,
+            }),
+        )
+        .await;
+    }
+
+    if method == "POST"
+        && let Some(session) = path.strip_prefix("/v1/client-view/")
+    {
+        return client_view::receive(&mut stream, ctx.store(), session, &body, &metrics).await;
+    }
 
     if method == "POST"
         && let Some(session) = path.strip_prefix("/v1/feedback/invite/")
@@ -1240,6 +1431,52 @@ async fn handle_request(
     }
 
     if let Some(rest) = path.strip_prefix("/v1/sessions/") {
+        // Reserve marked turn requests before any desktop read or worker
+        // routing. A malformed view must not claim the original /result or
+        // fall through to an unfiltered progress response.
+        if viewer.mobile
+            && let Some((session, tail)) = rest.split_once("/turns/")
+        {
+            let Some(request) =
+                continuity::phone::Request::parse(session, tail, method, &body, &viewer)
+                    .filter(|_| turn_id_header.is_none())
+            else {
+                return respond(
+                    &mut stream,
+                    "404 Not Found",
+                    "text/plain",
+                    b"no phone route",
+                )
+                .await;
+            };
+            return request
+                .handle(&mut stream, &ctx, &grant_provider, &token, &metrics)
+                .await;
+        }
+        #[cfg(target_os = "linux")]
+        if method == "GET"
+            && body.is_empty()
+            && let Some((session, tail)) = rest.split_once("/turns/")
+            && let Some((turn, endpoint)) = tail.split_once('/')
+            && worker::owner::route_read(
+                &stream, &ctx, session, turn, endpoint, &receipts, &metrics,
+            )
+            .await
+        {
+            return Ok(());
+        }
+        if let Some(id) = rest.strip_suffix("/continuity") {
+            return continuity::observe(
+                &mut stream,
+                &ctx,
+                &grant_provider,
+                method,
+                id,
+                viewer,
+                &metrics,
+            )
+            .await;
+        }
         if let Some((session_id, tail)) = rest.split_once("/turns/")
             && let Some(turn_id) = tail.strip_suffix("/result")
         {
@@ -1249,7 +1486,7 @@ async fn handle_request(
                 method,
                 session_id,
                 turn_id,
-                serving_model,
+                receipts,
                 &metrics,
             )
             .await;
@@ -1263,6 +1500,7 @@ async fn handle_request(
                 method,
                 session_id,
                 turn_id,
+                receipts.probe(),
                 &metrics,
             )
             .await;
@@ -1290,6 +1528,7 @@ async fn handle_request(
                 method,
                 session_id,
                 turn_id,
+                (!viewer.local_only).then_some(token.as_str()),
                 &metrics,
             )
             .await;
@@ -1348,74 +1587,44 @@ async fn handle_request(
                 )
                 .await;
             };
-            // Only on-demand clients promise not to reconnect automatically on EOF.
-            let idle = capabilities_header
-                .as_deref()
-                .is_some_and(|caps| caps.split(',').any(|cap| cap.trim() == CAP_IDLE_CLOSE_V1))
-                .then(|| {
-                    metrics
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .idle
-                        .track(ctx.tenant_id().as_key(), session_id, false)
-                })
-                .flatten();
-            let shutdown = if idle.is_some() {
-                let socket = stream.into_std()?;
-                let control = socket.try_clone()?;
-                stream = TcpStream::from_std(socket)?;
-                Some(control)
-            } else {
-                None
+            let offers = |name: &str| {
+                capabilities_header
+                    .as_deref()
+                    .is_some_and(|caps| caps.split(',').any(|cap| cap.trim() == name))
             };
-            let switch_resp = format!(
-                "HTTP/1.1 101 Switching Protocols\r\nUpgrade: {WORKER_UPGRADE_PROTOCOL}\r\nConnection: Upgrade\r\n\r\n"
-            );
-            stream.write_all(switch_resp.as_bytes()).await?;
-            stream.flush().await?;
-            let connection = {
-                let mut m = metrics.lock().unwrap_or_else(|e| e.into_inner());
-                m.worker_opened(WorkerSnapshot {
-                    tenant_id: ctx.tenant_id().as_key().to_string(),
-                    session_id: session_id.to_string(),
-                    workdir: workdir_header.clone(),
-                    connected_at_unix_s: now_unix_s(),
-                    idle_since_unix_s: None,
-                })
-            };
-            let attached = attach(
-                ctx,
-                session_id.to_string(),
-                stream,
-                workdir_header,
-                env_name_header,
-                client_env_header,
-            );
-            tokio::pin!(attached);
-            if let (Some(idle), Some(socket)) = (idle, shutdown) {
-                tokio::select! {
-                    () = &mut attached => {},
-                    result = idle.close_when_idle(socket) => {
-                        if let Err(error) = result { crate::gateway::oplog::log(format!("gateway idle shutdown: {error}")); }
-                        attached.await;
-                    }
-                }
-            } else {
-                attached.await;
+            if turn_id_header.is_some() && !body.is_empty() {
+                return respond(
+                    &mut stream,
+                    "400 Bad Request",
+                    "text/plain",
+                    b"unexpected worker body",
+                )
+                .await;
             }
-            metrics
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .worker_closed(connection);
-            return Ok(());
+            let binding = worker::Binding {
+                ctx,
+                session: session_id.to_owned(),
+                offer: worker::Offer {
+                    provider: grant_provider,
+                    workdir: workdir_header,
+                    name: env_name_header,
+                    client: client_env_header,
+                    idle_close: offers(CAP_IDLE_CLOSE_V1),
+                    probe: offers(CAP_PROBE_ENV_V1),
+                },
+                attach,
+            };
+            return worker::upgrade(stream, binding, turn_id_header.as_deref(), metrics).await;
         }
-        if let Some(session_id) = rest
-            .strip_suffix("/turn")
-            .or_else(|| rest.strip_suffix("/resume"))
+        if let Some((session_id, action)) = rest.rsplit_once('/')
+            && matches!(action, "turn" | "resume" | "scoped-turn" | "scoped-resume")
         {
-            if rest.ends_with("/resume") != migration.resume.is_some()
+            migration.requires_tool_scope = action.starts_with("scoped-");
+            if matches!(action, "resume" | "scoped-resume") != migration.resume.is_some()
                 || (migration.resume.is_some()
-                    && (!migration.enabled || turn_id_header.is_none() || supersede_stale_turn))
+                    && (!migration.enabled
+                        || turn_id_header.is_none()
+                        || supersede_stale_turn.is_some()))
             {
                 return respond(
                     &mut stream,
@@ -1443,11 +1652,7 @@ async fn handle_request(
                 )
                 .await;
             }
-            let errors = turns::TurnErrorSink {
-                tenant: ctx.tenant_id().as_key(),
-                session: session_id,
-                metrics: &metrics,
-            };
+            let errors = turns::TurnErrorSink::new(&ctx, session_id, &metrics);
             if let Err(missing) =
                 check_capabilities(capabilities_header.as_deref(), &[CAP_TURNS_V1])
             {
@@ -1483,7 +1688,45 @@ async fn handle_request(
                     )
                     .await;
             }
+            // Unlike check_capabilities, a missing header never opts a legacy
+            // client in. Handoff resumes cannot acquire new workspace authority.
+            let sandbox_requested = migration.resume.is_none()
+                && capabilities_header.as_deref().is_some_and(|caps| {
+                    caps.split(',').any(|cap| cap.trim() == CAP_ENV_SANDBOX_V1)
+                });
+            // The request is the sole owner. Cloned contexts and cached tools
+            // carry only a Weak, including while awaiting admission or streaming.
+            let owner = turn_account.map(Arc::new);
+            let sandbox = match (sandbox_requested, owner.as_ref()) {
+                (false, None) => None,
+                (false, Some(_)) => {
+                    return errors
+                        .plain(&mut stream, "400 Bad Request", "unexpected authorization")
+                        .await;
+                }
+                (true, None) => {
+                    return errors
+                        .plain(&mut stream, "401 Unauthorized", "account required")
+                        .await;
+                }
+                (true, Some(account)) => {
+                    let Some(verify) = handlers
+                        .account_verifier
+                        .filter(|_| handlers.turn_executor.is_some())
+                    else {
+                        return errors
+                            .plain(&mut stream, "501 Not Implemented", "sandbox unavailable")
+                            .await;
+                    };
+                    Some(turns::SandboxAuth {
+                        account,
+                        verify,
+                        grant_provider: &grant_provider,
+                    })
+                }
+            };
             migration.grant_expires = grant_expires;
+            migration.expected_revision = viewer.revision;
             return handle_live_turn(
                 &mut stream,
                 &ctx,
@@ -1494,64 +1737,19 @@ async fn handle_request(
                 os_header,
                 handlers.turn_admission,
                 handlers.turn_executor,
-                supersede_stale_turn,
+                supersede_stale_turn.as_deref(),
                 stream_turn,
                 capabilities_header.as_deref().is_some_and(|caps| {
                     check_capabilities(Some(caps), &[CAP_TURN_RECOVERY_V1]).is_ok()
                 }),
+                receipts.include_usage(),
                 migration,
+                sandbox,
                 metrics,
             )
             .await;
         }
-        let session_id = rest;
-        if !valid_session_id(session_id) {
-            return respond(
-                &mut stream,
-                "400 Bad Request",
-                "text/plain",
-                b"invalid session id",
-            )
-            .await;
-        }
-        let rel = format!("sessions/{session_id}.json");
-        match method {
-            "PUT" => match ctx.store().write_scoped(&rel, &body) {
-                Ok(_) => {
-                    return respond(
-                        &mut stream,
-                        "200 OK",
-                        "application/json",
-                        br#"{"saved":true}"#,
-                    )
-                    .await;
-                }
-                Err(_) => {
-                    return respond(
-                        &mut stream,
-                        "500 Internal Server Error",
-                        "text/plain",
-                        b"write failed",
-                    )
-                    .await;
-                }
-            },
-            "GET" => match ctx.store().read_scoped(&rel) {
-                Ok(data) => return respond(&mut stream, "200 OK", "application/json", &data).await,
-                Err(_) => {
-                    return respond(&mut stream, "404 Not Found", "text/plain", b"not found").await;
-                }
-            },
-            _ => {
-                return respond(
-                    &mut stream,
-                    "405 Method Not Allowed",
-                    "text/plain",
-                    b"method not allowed",
-                )
-                .await;
-            }
-        }
+        return session_file::handle(&mut stream, &ctx, method, rest, &body).await;
     }
 
     respond(&mut stream, "404 Not Found", "text/plain", b"not found").await

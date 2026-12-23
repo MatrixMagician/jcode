@@ -1,3 +1,4 @@
+mod local_resume;
 #[path = "tool_unlock.rs"]
 mod tool_unlock;
 
@@ -24,6 +25,19 @@ impl Agent {
         user_message: &str,
         attachments: Vec<(String, String)>,
     ) -> Result<()> {
+        self.run_foreground(user_message, attachments, true)
+            .await
+            .map(|_| ())
+    }
+
+    /// `run --json` and plain `run` differ in rendering, not lifecycle.
+    /// Internal captures must not start a foreground telemetry turn.
+    async fn run_foreground(
+        &mut self,
+        user_message: &str,
+        attachments: Vec<(String, String)>,
+        print_output: bool,
+    ) -> Result<String> {
         let lease = self.claim_server_turn()?;
         let _runtime_activity =
             crate::runtime_activity::global().try_enter_session(&self.session.id)?;
@@ -33,12 +47,11 @@ impl Agent {
         if trace_enabled() {
             eprintln!("[trace] session_id {}", self.session.id);
         }
+        crate::telemetry::record_turn();
         let turn_started_at = Instant::now();
         let start_message_index = self.message_count();
         self.fire_turn_start_hook("run");
-        let result = self.run_turn_observed(&lease, true, None).await.map(|_| ());
-        // `jcode run` uses this path, so headless turns fire the same
-        // lifecycle hooks as streaming turns (docs/HOOKS.md).
+        let result = self.run_turn_observed(&lease, print_output, None).await;
         self.fire_turn_end_hook(&result, turn_started_at, start_message_index);
         result
     }
@@ -63,26 +76,6 @@ impl Agent {
         display_role: Option<crate::session::StoredDisplayRole>,
         status: Option<&crate::server::CaptureStatus>,
     ) -> Result<String> {
-        self.capture_with_attachments(user_message, Vec::new(), display_role, status)
-            .await
-    }
-
-    pub async fn run_once_capture_with_attachments(
-        &mut self,
-        user_message: &str,
-        attachments: Vec<(String, String)>,
-    ) -> Result<String> {
-        self.capture_with_attachments(user_message, attachments, None, None)
-            .await
-    }
-
-    async fn capture_with_attachments(
-        &mut self,
-        user_message: &str,
-        attachments: Vec<(String, String)>,
-        display_role: Option<crate::session::StoredDisplayRole>,
-        status: Option<&crate::server::CaptureStatus>,
-    ) -> Result<String> {
         let lease = self.claim_server_turn()?;
         let _runtime_activity =
             crate::runtime_activity::global().try_enter_session(&self.session.id)?;
@@ -90,7 +83,7 @@ impl Agent {
         self.announce_late_skills();
         self.append_user_context_message_with_display_role(
             user_message,
-            attachments,
+            Vec::new(),
             display_role,
             false,
         )?;
@@ -98,6 +91,14 @@ impl Agent {
             eprintln!("[trace] session_id {}", self.session.id);
         }
         self.run_turn_observed(&lease, false, status).await
+    }
+
+    pub async fn run_once_capture_with_attachments(
+        &mut self,
+        user_message: &str,
+        attachments: Vec<(String, String)>,
+    ) -> Result<String> {
+        self.run_foreground(user_message, attachments, false).await
     }
 
     /// Run one conversation turn with streaming events via mpsc channel (per-client)
@@ -170,12 +171,31 @@ impl Agent {
         self.emit_context_messages_since(alert_start, &event_tx);
 
         let system_reminder = system_reminder.filter(|value| !value.trim().is_empty());
+        // The F2 client renders its own switch notice. Keep the instruction
+        // out of both the live context echo and the rendered transcript.
+        let local_resume = user_message.trim().is_empty()
+            && images.is_empty()
+            && system_reminder.as_deref() == Some(Self::LOCAL_RESUME_REMINDER);
+        if local_resume {
+            anyhow::ensure!(
+                self.uses_local_provider(),
+                "Local continuation requires a local provider"
+            );
+            anyhow::ensure!(
+                Self::local_resume_prompt(&self.session.messages).is_some(),
+                "Local continuation stopped: the request is missing or was already continued. Check the transcript before retrying."
+            );
+        }
         // A reminder-only turn (e.g. reload recovery) used to persist an empty
         // user message, so the model saw a blank prompt and asked about it.
         // Carry the reminder as the turn's message instead.
         let (user_message, system_reminder, display_role, continues_turn) = match system_reminder {
             Some(reminder) if user_message.trim().is_empty() && images.is_empty() => (
-                std::borrow::Cow::Owned(format!("[auto] {}", reminder.trim())),
+                std::borrow::Cow::Owned(if local_resume {
+                    reminder
+                } else {
+                    format!("[auto] {}", reminder.trim())
+                }),
                 None,
                 display_role.or(Some(crate::session::StoredDisplayRole::System)),
                 true,
@@ -199,9 +219,10 @@ impl Agent {
             continues_turn,
         )?;
         // Jarvis input already has a user echo (or a turn-start pickup).
-        if continues_turn
-            || display_role
-                .is_some_and(|role| role != crate::session::StoredDisplayRole::JarvisUser)
+        if !local_resume
+            && (continues_turn
+                || display_role
+                    .is_some_and(|role| role != crate::session::StoredDisplayRole::JarvisUser))
         {
             self.emit_context_messages_since(input_start, &event_tx);
         }
@@ -215,6 +236,7 @@ impl Agent {
             self.append_turn_system_reminder(&reminder)?;
             self.emit_context_messages_since(reminder_start, &event_tx);
         }
+        crate::session_metrics::record_turn(&self.session.id);
         crate::telemetry::record_turn();
         let turn_started_at = Instant::now();
         let start_message_index = self.message_count();
@@ -393,9 +415,9 @@ impl Agent {
 
     /// Fire the `turn_end` observer hook with turn outcome metadata.
     /// No-op (without building the payload) when the hook is not configured.
-    fn fire_turn_end_hook(
+    fn fire_turn_end_hook<T>(
         &self,
-        result: &Result<()>,
+        result: &Result<T>,
         started_at: Instant,
         start_message_index: usize,
     ) {
@@ -416,7 +438,9 @@ impl Agent {
             let snippet: String = text.chars().take(LAST_TEXT_LIMIT).collect();
             event = event.field("LAST_ASSISTANT_TEXT", snippet);
         }
-        if let Some(usage) = turn_token_usage_after(&self.session.messages, start_message_index) {
+        if !self.session.has_omitted_response_since(start_message_index)
+            && let Some(usage) = turn_token_usage_after(&self.session.messages, start_message_index)
+        {
             if let Some(value) = usage.prompt_tokens {
                 event = event.field("PROMPT_TOKENS", value.to_string());
             }
@@ -554,24 +578,28 @@ impl Agent {
         }
         let tools = match &self.locked_tools {
             Some(tools) => tools.clone(),
-            None => self.build_filtered_tool_definitions().await,
+            None => Arc::new(self.build_filtered_tool_definitions().await),
         };
         let prompt = self.build_system_prompt_split(None);
         self.provider.prewarm(&tools, &prompt.static_part).await;
     }
 
-    pub(super) async fn tool_definitions(&mut self) -> Vec<ToolDefinition> {
-        use crate::tool::Tool;
-        let mut tools = self.cached_tool_definitions().await;
-        // Apply after the locked snapshot so another client resuming this
-        // session neither inherits nor misses the issuing client's renderer.
-        use crate::tool::inline_html;
+    pub(in crate::agent) fn add_inline_html(&self, tools: &mut ToolSnapshot) {
+        use crate::tool::{Tool, inline_html};
         if inline_html::enabled(&self.session.id)
             && self.validate_tool_allowed(inline_html::NAME).is_ok()
             && !tools.iter().any(|tool| tool.name == inline_html::NAME)
         {
-            tools.push(inline_html::InlineHtml.to_definition());
+            Arc::make_mut(tools).push(inline_html::InlineHtml.to_definition());
         }
+    }
+
+    pub(super) async fn tool_definitions(&mut self) -> ToolSnapshot {
+        use crate::tool::Tool;
+        let mut tools = self.cached_tool_definitions().await;
+        // Apply after the locked snapshot so another client resuming this
+        // session neither inherits nor misses the issuing client's renderer.
+        self.add_inline_html(&mut tools);
         // Offer the client clock for Persistent, including API sessions that
         // can no longer add hosted tools after compaction. The provider drops
         // the function whenever it can use a native clock instead.
@@ -580,12 +608,12 @@ impl Agent {
             && self.validate_tool_allowed("clock").is_ok()
             && !tools.iter().any(|tool| tool.name == "clock")
         {
-            tools.push(crate::tool::clock::Clock.to_definition());
+            Arc::make_mut(&mut tools).push(crate::tool::clock::Clock.to_definition());
         }
         tools
     }
 
-    async fn cached_tool_definitions(&mut self) -> Vec<ToolDefinition> {
+    async fn cached_tool_definitions(&mut self) -> ToolSnapshot {
         if self.session.is_canary {
             self.registry.register_selfdev_tools().await;
         }
@@ -677,7 +705,8 @@ impl Agent {
             "Locking tool list at {} tools for cache stability",
             tools.len()
         ));
-        self.locked_tools = Some(tools.clone());
+        let tools = tool_snapshot::freeze(tools);
+        self.locked_tools = Some(Arc::clone(&tools));
         self.locked_tools_native_deferred = false;
         // Per-server definitions in the snapshot itself (eager mode) are
         // already described to the model; never announce them again.
@@ -708,33 +737,37 @@ impl Agent {
     /// definitions are appended as deferred on every turn from the live
     /// registry. They never enter the cached prefix, so adding, removing, or
     /// reconnecting servers costs no prompt-cache miss.
-    async fn native_deferred_tool_definitions(&mut self) -> Vec<ToolDefinition> {
-        let current = self.build_filtered_tool_definitions().await;
-        let eager = match &self.locked_tools {
+    async fn native_deferred_tool_definitions(&mut self) -> ToolSnapshot {
+        let mut current = self.build_filtered_tool_definitions().await;
+        let mut eager = match &self.locked_tools {
             // A snapshot locked before switching to the native path may still
             // carry eager MCP definitions; keep them eager for cache stability
             // (they are still callable) but never duplicate them as deferred.
             Some(locked) => locked.clone(),
             None => {
-                let eager = ToolDefinition::eager(&current);
+                let (deferred, eager): (Vec<_>, Vec<_>) =
+                    current.into_iter().partition(|tool| tool.defer_loading);
+                current = deferred;
+                let eager = tool_snapshot::freeze(eager);
                 logging::info(&format!(
                     "Locking eager tool list at {} tools for cache stability (MCP tools deferred)",
                     eager.len()
                 ));
-                self.locked_tools = Some(eager.clone());
+                self.locked_tools = Some(Arc::clone(&eager));
                 self.locked_tools_native_deferred = true;
                 eager
             }
         };
         self.mcp_late_register_resolved = true;
-        let mut tools = eager;
-        let eager_names: HashSet<String> = tools.iter().map(|t| t.name.clone()).collect();
-        tools.extend(
-            current
-                .into_iter()
-                .filter(|t| t.defer_loading && !eager_names.contains(&t.name)),
-        );
-        tools
+        current.retain(|tool| tool.defer_loading);
+        if !current.is_empty() {
+            let eager_names: HashSet<&str> = eager.iter().map(|t| t.name.as_str()).collect();
+            current.retain(|tool| !eager_names.contains(tool.name.as_str()));
+            if !current.is_empty() {
+                Arc::make_mut(&mut eager).extend(current);
+            }
+        }
+        eager
     }
 
     /// Build the agent's tool definitions from the registry, applying the
@@ -802,7 +835,8 @@ impl Agent {
             .iter()
             .flat_map(|config| config.disabled.iter().cloned())
             .collect();
-        let loader_allowed = allowed.is_none_or(|set| self.registry.tool_is_allowed(set, loader))
+        let loader_allowed = self.registry.turn_allows(loader)
+            && allowed.is_none_or(|set| self.registry.tool_is_allowed(set, loader))
             && !self.registry.tool_is_disabled(&self.disabled_tools, loader)
             && !self.registry.tool_is_disabled(&sdk_disabled, loader);
         crate::tool::load_tools::apply_deferral(
@@ -811,7 +845,10 @@ impl Agent {
             loader_allowed,
             |name| crate::tool::sdk::custom(&self.session.id, name),
         );
-        tools.retain(|def| crate::tool::creation_allows(&self.session.id, &def.name));
+        tools.retain(|def| {
+            self.registry.turn_allows(&def.name)
+                && crate::tool::creation_allows(&self.session.id, &def.name)
+        });
         tools
     }
 
@@ -1243,12 +1280,8 @@ impl Agent {
     }
 
     pub(super) fn validate_tool_allowed(&self, name: &str) -> Result<()> {
-        let unqualified_name = name.strip_prefix("functions.").unwrap_or(name);
-        let name = if crate::tool::sdk::custom(&self.session.id, unqualified_name) {
-            unqualified_name
-        } else {
-            Registry::resolve_tool_name(unqualified_name)
-        };
+        let name = Registry::resolve_tool_name_for_session(&self.session.id, name);
+        self.registry.check_turn_scope(name)?;
         anyhow::ensure!(
             crate::tool::creation_allows(&self.session.id, name),
             "Tool '{}' is not allowed by session creation policy",

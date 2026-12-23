@@ -277,7 +277,7 @@ fn crash_resume_hint_lines(
     if crashed.len() == 1 {
         vec![
             format!(
-                "{yellow}💥 Session {bold}{session_label}{reset}{yellow} crashed. Resume with:{reset}  jcode --resume {id}"
+                "{yellow}Session {bold}{session_label}{reset}{yellow} was interrupted locally. Resume with:{reset}  jcode --resume {id}"
             ),
             // Always mention the picker. Showing only the ID form reads as
             // "write this down or lose the session", when bare
@@ -287,7 +287,7 @@ fn crash_resume_hint_lines(
     } else {
         vec![
             format!(
-                "{yellow}💥 {} sessions crashed recently. Most recent: {bold}{session_label}{reset}",
+                "{yellow}{} sessions were interrupted locally. Most recent: {bold}{session_label}{reset}",
                 crashed.len()
             ),
             format!("{yellow}   Resume with:{reset}  jcode --resume {id}"),
@@ -316,6 +316,8 @@ mod crash_resume_hint_tests {
         let lines = crash_resume_hint_lines(&[session("ses_koala_123", "koala")], "", "", "");
         let joined = lines.join("\n");
 
+        assert!(joined.contains("was interrupted locally"), "{joined}");
+        assert!(!joined.contains("crashed"), "{joined}");
         assert!(
             joined.contains("jcode --resume ses_koala_123"),
             "the direct resume command must still be offered: {joined}"
@@ -341,7 +343,11 @@ mod crash_resume_hint_tests {
         );
         let joined = lines.join("\n");
 
-        assert!(joined.contains("2 sessions crashed"), "{joined}");
+        assert!(
+            joined.contains("2 sessions were interrupted locally"),
+            "{joined}"
+        );
+        assert!(!joined.contains("crashed"), "{joined}");
         assert!(joined.contains("jcode --resume ses_koala_123"), "{joined}");
         assert!(joined.contains("List all:"), "{joined}");
     }
@@ -515,12 +521,7 @@ fn cleanup_tui_runtime_for_run_result(
 }
 
 fn run_result_will_exec(run_result: &crate::tui::RunResult, extra_exec: bool) -> bool {
-    extra_exec
-        || run_result.reload_session.is_some()
-        || run_result.rebuild_session.is_some()
-        || run_result.update_session.is_some()
-        || run_result.restart_session.is_some()
-        || run_result.hibernate_session.is_some()
+    extra_exec || super::hot_exec::has_requested_action(run_result)
 }
 
 fn export_tui_exec_handoff(state: &TuiRuntimeState) {
@@ -887,12 +888,21 @@ mod tests {
                 "rebuild" => result.rebuild_session = Some("session_test".into()),
                 "update" => result.update_session = Some("session_test".into()),
                 "restart" => result.restart_session = Some("session_test".into()),
+                "local" => result.restart_local_session = Some("session_test".into()),
+                "hibernate" => result.hibernate_session = Some("session_test".into()),
                 _ => unreachable!(),
             }
             result
         };
 
-        for field in ["reload", "rebuild", "update", "restart"] {
+        for field in [
+            "reload",
+            "rebuild",
+            "update",
+            "restart",
+            "local",
+            "hibernate",
+        ] {
             assert!(
                 run_result_will_exec(&with(field), false),
                 "{field} must preserve terminal modes across exec"

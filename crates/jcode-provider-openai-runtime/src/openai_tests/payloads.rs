@@ -244,6 +244,30 @@ fn websocket_delta_removes_only_matched_previous_response_output() {
 }
 
 #[test]
+fn websocket_delta_matches_visible_citations_without_rewriting_provider_output() {
+    let marker = "\u{e200}cite\u{e202}turn0view0\u{e201}";
+    let annotation = serde_json::json!({"type":"url_citation", "start_index":6,
+        "end_index":6+marker.chars().count(), "url":"https://example.org", "title":"Source"});
+    for (annotations, visible) in [
+        (vec![annotation], "Read. [Source](<https://example.org>)"),
+        (vec![], "Read."),
+    ] {
+        let raw = serde_json::json!({"type":"message","role":"assistant", "content":[{"type":"output_text", "text":format!("Read. {marker}"), "annotations":annotations}]});
+        let mut output = vec![];
+        observe_ws_response_output_event(
+            &serde_json::json!({"type":"response.output_item.done", "item":raw}),
+            &mut output,
+        );
+        let replay = serde_json::json!({"type":"message", "role":"assistant", "content":[{"type":"output_text", "text":visible}]});
+        let (delta, skipped) =
+            persistent_ws_incremental_items(&[replay.clone(), replay.clone()], 0, &output);
+        assert_eq!(skipped, 1);
+        assert_eq!(delta, vec![replay]);
+        assert_eq!(output, vec![raw]);
+    }
+}
+
+#[test]
 fn websocket_delta_preserves_unmatched_nontext_assistant_content() {
     let previous = serde_json::json!({"type":"message", "role":"assistant", "content":[{"type":"refusal", "refusal":"previous"}]});
     let injected = serde_json::json!({"type":"message", "role":"assistant", "content":[{"type":"refusal", "refusal":"different"}]});
@@ -778,6 +802,41 @@ fn persistent_compacted_api_failover_keeps_tool_results_and_client_deadline() {
         &explicit_max["input"].as_array().unwrap()[1..],
         build_responses_input(&history)
     );
+}
+
+#[test]
+fn persistent_direct_repair_preserves_the_original_prompt_budget_and_wire_settings() {
+    let _guard = jcode_base::storage::lock_test_env();
+    let model = "gpt-6.3-astra";
+    let provider = OpenAIProvider::new(api_key_creds("sk-test-repair"));
+    provider.set_model(model).unwrap();
+    provider.set_reasoning_effort("persistent").unwrap();
+    let mut prompt = user_text("read this");
+    prompt.timestamp = Some("2026-12-15T01:00:00Z".parse().unwrap());
+    let history = [
+        prompt,
+        assistant_tool_use(
+            "call_time",
+            "clock",
+            serde_json::json!({"action":"curr_time"}),
+        ),
+        ChatMessage::tool_result("call_time", "2026-12-15T01:00:01Z", false),
+        assistant_tool_use("call_1", "read", serde_json::json!({})),
+        ChatMessage::tool_result("call_1", "already ran", false),
+    ];
+    let (mut wire, repair) =
+        provider.prepare_response_request(model, &history, &[], "instructions", false);
+    assert!(persistent_reasoning::enabled(&wire));
+    assert_eq!(wire["input"][2]["name"], "jcode_local_clock");
+    assert_eq!(wire["input"][3]["call_id"], "call_time");
+    let mut expected = wire.clone();
+    expected["input"] =
+        provider.response_request_for_model(model, &history, &[], "instructions", true)["input"]
+            .take();
+    expected["reasoning"] = serde_json::json!({"effort":"max","summary":"auto"});
+    repair.unwrap().apply(&mut wire);
+    assert_eq!(wire, expected);
+    assert_eq!(provider.reasoning_effort().as_deref(), Some("persistent"));
 }
 
 #[test]

@@ -9,13 +9,16 @@ pub(super) struct Selection {
     pub provider: String,
     pub route: Option<TurnRoute>,
     pub allow_account_failover: bool,
+    pub allow_model_fallback: bool,
     pub reasoning_effort: Option<String>,
 }
 
 /// Native vault routes are not arbitrary OpenAI-compatible endpoints. Reject
 /// known mismatches without turning the offline catalog into an allowlist.
 pub(super) fn compatible(provider: &str, method: Option<&str>, model: &str) -> bool {
-    if model == jcode_provider_core::CHATGPT_WEB_MODEL {
+    if model == jcode_provider_core::CHATGPT_WEB_MODEL
+        || jcode_provider_core::is_model_picker_placeholder(model)
+    {
         return false;
     }
     if matches!(
@@ -62,6 +65,7 @@ impl Selection {
             provider,
             route: None,
             allow_account_failover: false,
+            allow_model_fallback: true,
             reasoning_effort: None,
         }
     }
@@ -75,8 +79,43 @@ impl Selection {
             .unwrap_or(gateway_url);
         // Old serverless sessions saved the relay's display name as a model.
         // It is a provider default, not an upstream model identifier.
-        let legacy = request.strip_suffix(&format!(" ({host})"));
-        let request = legacy.unwrap_or(request);
+        let mut selected = self.select_spec(
+            request
+                .strip_suffix(&format!(" ({host})"))
+                .unwrap_or(request),
+        )?;
+        // Old sessions persisted the credential but not its implicit account.
+        // Restore them against this upload, not an unrelated machine login.
+        selected
+            .bind_implicit_subscription(&super::ServerlessGatewayProvider::vault_provider_keys());
+        Ok(selected)
+    }
+
+    /// Choosing OAuth specifies the billing method, not a particular login.
+    /// The uploaded primary comes first. Never skip an unidentified primary to
+    /// guess another login, or turn a named pin into a pooled selection.
+    pub(super) fn bind_implicit_subscription(&mut self, keys: &[String]) {
+        let Some(route) = self.route.as_mut() else {
+            return;
+        };
+        let family = match route.api_method.as_deref() {
+            Some("openai-oauth") => "openai",
+            Some("claude-oauth") => "claude",
+            _ => return,
+        };
+        if let Some(key) = keys
+            .iter()
+            .find(|key| key.split(':').next() == Some(family))
+        {
+            let method = super::ServerlessGatewayProvider::pool_key_to_api_method(key);
+            if jcode_provider_core::oauth_account_label(&method).is_some() {
+                route.api_method = Some(method);
+                self.allow_account_failover = true;
+            }
+        }
+    }
+
+    pub(super) fn select_spec(&self, request: &str) -> Result<Self> {
         if matches!(request, "anthropic" | "claude" | "openai") {
             return Ok(Self::new(
                 if request == "claude" {
@@ -141,6 +180,8 @@ impl Selection {
             // A model-only change retains the current account policy as well
             // as its credential. Only an explicit route selection pins it.
             allow_account_failover: model_only && self.allow_account_failover,
+            // Even selecting the same model by name is an explicit pin.
+            allow_model_fallback: false,
             reasoning_effort: None,
         };
         next.reasoning_effort = self.reasoning_effort.clone().filter(|effort| {
@@ -177,6 +218,7 @@ impl Selection {
 
 #[cfg(test)]
 mod tests {
+    use super::super::live_relay::RelayItem::Event;
     use super::*;
     use crate::provider::Provider;
 
@@ -200,6 +242,8 @@ mod tests {
         let provider = gateway();
         provider.set_model("openai-oauth@work:gpt-future").unwrap();
         for wrong in [
+            "Loading models…",
+            "openai-oauth@work:Loading models...",
             "claude-opus-5-5",
             "openai-oauth@work:claude-opus-5-5",
             "gpt-5.4-pro",
@@ -221,6 +265,45 @@ mod tests {
             .set_model("claude-oauth@other:claude-opus-5-5")
             .unwrap();
         assert!(provider.set_model("gpt-future").is_err());
+    }
+
+    #[tokio::test]
+    async fn serverless_onboarding_choice_survives_resume_but_same_model_pin_revokes_it() {
+        use crate::{agent::Agent, session::Session, tool::Registry};
+        use std::sync::Arc;
+
+        let _sandbox = crate::auth::test_sandbox::AuthTestSandbox::new().unwrap();
+        let model = jcode_provider_core::DEFAULT_OPENAI_MODEL;
+        let route = crate::provider::RouteSelection {
+            model: model.into(),
+            api_method: "openai-oauth@a".into(),
+            runtime_key: jcode_provider_core::RuntimeKey::OpenAIOAuth,
+            provider_label: "OpenAI".into(),
+            detail: String::new(),
+        };
+        let original = Arc::new(gateway());
+        let mut agent = Agent::new(original.clone(), Registry::empty());
+        agent.set_route_selection_from_auth(&route).unwrap();
+        assert!(original.automatic_model_fallback());
+        assert!(!original.automatic_account_failover());
+        agent.persist_session_now().unwrap();
+        let id = agent.session_id().to_owned();
+        drop(agent);
+        for automatic in [true, false] {
+            let relay = Arc::new(gateway());
+            let mut agent = Agent::new_with_session(
+                relay.clone(),
+                Registry::empty(),
+                Session::load(&id).unwrap(),
+                None,
+            );
+            agent.ensure_session_lease().unwrap();
+            assert_eq!(relay.automatic_model_fallback(), automatic);
+            assert_eq!(relay.oauth_account_label().as_deref(), Some("a"));
+            agent.set_route_selection(&route).unwrap();
+            assert!(!relay.automatic_model_fallback());
+            agent.persist_session_now().unwrap();
+        }
     }
 
     #[tokio::test]
@@ -479,9 +562,9 @@ mod tests {
             "claude-actual",
             "claude-late",
         ] {
-            tx.try_send(Ok(StreamEvent::ResolvedModel {
+            tx.try_send(Event(Ok(StreamEvent::ResolvedModel {
                 model: model.into(),
-            }))
+            })))
             .unwrap();
         }
         drop(tx);
@@ -520,9 +603,9 @@ mod tests {
         let (tx, rx) = tokio::sync::mpsc::channel(4);
         let mut old = serving_stream(&provider, "openai", rx);
         for model in ["gpt-live", "gpt-live", "gpt-refined", "gpt-late"] {
-            tx.try_send(Ok(StreamEvent::ResolvedModel {
+            tx.try_send(Event(Ok(StreamEvent::ResolvedModel {
                 model: model.into(),
-            }))
+            })))
             .unwrap();
         }
         drop(tx);
@@ -535,7 +618,7 @@ mod tests {
         let (tx, rx) = tokio::sync::mpsc::channel(1);
         let mut legacy = serving_stream(&provider, "openai", rx);
         assert_eq!(provider.serving_model(), None);
-        tx.try_send(Ok(StreamEvent::MessageEnd { stop_reason: None }))
+        tx.try_send(Event(Ok(StreamEvent::MessageEnd { stop_reason: None })))
             .unwrap();
         assert!(matches!(
             legacy.next().await,
@@ -548,6 +631,144 @@ mod tests {
             provider.active_route_api_method().as_deref(),
             Some("openai-oauth@work")
         );
+    }
+
+    #[tokio::test]
+    async fn hosted_receipt_reconfirms_same_identity_after_handoff_or_rollback() -> Result<()> {
+        use super::super::{
+            handoff::FinishedTurn,
+            live_relay::{self, RelayItem},
+        };
+        use crate::message::StreamEvent as S;
+        use futures::StreamExt;
+        use jcode_provider_core::ResolvedCredential::ApiKey;
+        let provider = gateway();
+        provider.set_model("openai-api:gpt-5.4")?;
+        for reset in [
+            RelayItem::Reset,
+            Event(Ok(S::RetryRollback { attempt: 1, max: 2 })),
+        ] {
+            let (tx, rx) = tokio::sync::mpsc::channel(12);
+            let mut stream = live_relay::serving_stream(&provider, "openai", rx);
+            let rollback = matches!(reset, Event(_));
+            let account = Some("openai-api".to_owned());
+            let model = Some("gpt-5.4".to_owned());
+            for e in live_relay::identity_events(account.clone(), model.clone()) {
+                tx.try_send(Event(Ok(e))).unwrap();
+            }
+            tx.try_send(reset).unwrap();
+            live_relay::finish(
+                &tx,
+                FinishedTurn {
+                    response: String::new(),
+                    served_account: account,
+                    served_model: model,
+                    response_usage: None,
+                    session_api_cost: None,
+                },
+                "openai",
+                &Default::default(),
+                None,
+            )
+            .await;
+            drop(tx);
+            for round in 0..2 {
+                if rollback && round == 1 {
+                    assert!(matches!(
+                        stream.next().await.unwrap()?,
+                        S::RetryRollback { .. }
+                    ));
+                    assert_eq!(provider.active_resolved_credential(), None);
+                    assert_eq!(provider.serving_model(), None);
+                }
+                assert!(
+                    matches!(stream.next().await.unwrap()?, S::ServingAccount {account_key} if account_key == "openai-api")
+                );
+                assert_eq!(provider.active_resolved_credential(), Some(ApiKey));
+                assert!(
+                    matches!(stream.next().await.unwrap()?, S::ResolvedModel {model} if model == "gpt-5.4")
+                );
+            }
+            assert!(matches!(
+                stream.next().await.unwrap()?,
+                S::MessageEnd { .. }
+            ));
+            assert!(stream.next().await.is_none());
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn hosted_receipt_without_account_clears_pin_and_same_model_progress() -> Result<()> {
+        use super::super::{handoff::FinishedTurn, live_relay};
+        use crate::message::StreamEvent as S;
+        use futures::StreamExt;
+        let provider = gateway();
+        provider.set_model("openai-oauth@work:gpt-5.4")?;
+        for progress in [false, true] {
+            provider.lock_serving().account = Some("openai-api".into());
+            let (tx, rx) = tokio::sync::mpsc::channel(12);
+            let mut stream = live_relay::serving_stream(&provider, "openai", rx);
+            let model = Some("gpt-5.4".to_owned());
+            if progress {
+                for e in live_relay::identity_events(Some("openai-api".into()), model.clone()) {
+                    tx.try_send(Event(Ok(e))).unwrap();
+                }
+                assert!(matches!(
+                    stream.next().await.unwrap()?,
+                    S::ServingAccount { .. }
+                ));
+                assert!(matches!(
+                    stream.next().await.unwrap()?,
+                    S::ResolvedModel { .. }
+                ));
+                assert!(provider.active_resolved_credential().is_some());
+            }
+            live_relay::finish(
+                &tx,
+                FinishedTurn {
+                    response: String::new(),
+                    served_account: None,
+                    served_model: model,
+                    session_api_cost: None,
+                    response_usage: Some(jcode_serverless::gateway::ResponseUsage {
+                        input_tokens: Some(1000),
+                        output_tokens: Some(1000),
+                        ..Default::default()
+                    }),
+                },
+                "openai",
+                &Default::default(),
+                None,
+            )
+            .await;
+            drop(tx);
+            assert!(
+                matches!(stream.next().await.unwrap()?, S::ResolvedModel { model } if model == "gpt-5.4")
+            );
+            assert_eq!(provider.serving_account_key(), None);
+            assert_eq!(provider.serving_oauth_account_label(), None);
+            assert_eq!(provider.active_resolved_credential(), None);
+            assert_eq!(provider.oauth_account_label().as_deref(), Some("work"));
+            assert!(matches!(
+                stream.next().await.unwrap()?,
+                S::InputIncludesCache(true)
+            ));
+            assert!(matches!(
+                stream.next().await.unwrap()?,
+                S::TokenUsage {
+                    input_tokens: Some(1000),
+                    output_tokens: Some(1000),
+                    ..
+                }
+            ));
+            assert!(matches!(
+                stream.next().await.unwrap()?,
+                S::MessageEnd { .. }
+            ));
+            assert!(stream.next().await.is_none());
+        }
+        Ok(())
     }
 
     #[tokio::test]
@@ -577,17 +798,17 @@ mod tests {
             Some("configured")
         );
         provider.lock_serving().account = Some("openai-api".into());
-        tx.send(Ok(StreamEvent::ServingAccount {
+        tx.send(Event(Ok(StreamEvent::ServingAccount {
             account_key: "openai:old".into(),
-        }))
+        })))
         .await
         .unwrap();
-        tx.send(Ok(StreamEvent::ResolvedModel {
+        tx.send(Event(Ok(StreamEvent::ResolvedModel {
             model: "gpt-old".into(),
-        }))
+        })))
         .await
         .unwrap();
-        tx.send(Ok(StreamEvent::MessageEnd { stop_reason: None }))
+        tx.send(Event(Ok(StreamEvent::MessageEnd { stop_reason: None })))
             .await
             .unwrap();
         drop(tx);

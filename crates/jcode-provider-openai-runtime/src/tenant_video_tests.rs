@@ -176,6 +176,30 @@ async fn native_video_stateless_sse_preserves_items_usage_and_order() {
 }
 
 #[tokio::test]
+async fn persistent_rejection_after_a_video_read_does_not_replay() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let api = provider(
+        false,
+        format!("http://{}/responses", listener.local_addr().unwrap()),
+    );
+    api.set_reasoning_effort("persistent").unwrap();
+    let server = tokio::spawn(async move {
+        let first = serve(&listener, 200, &done(json!([metadata()])), 0).await.1;
+        assert!(persistent_reasoning::enabled(&first));
+        serve(&listener, 400, persistent::SWITCH_REJECTION, 0)
+            .await
+            .1
+    });
+    let error = run(&api).await.unwrap_err();
+    assert!(
+        error.to_string().contains(persistent::SWITCH_REJECTION),
+        "{error}"
+    );
+    let continued = server.await.unwrap();
+    assert_eq!(continued["input"][3]["type"], "video_metadata_call_output");
+}
+
+#[tokio::test]
 async fn codex_video_preview_is_labelled_and_preserves_mixed_input() {
     let (endpoint, server) = mock(200, sse()).await;
     let events = run(&provider(true, endpoint)).await.unwrap();
@@ -241,6 +265,51 @@ async fn video_rejects_unbound_readers_and_unknown_or_repeated_references() {
         let error = run(&provider(false, url)).await.unwrap_err();
         assert!(error.to_string().contains(expected), "{error}");
         assert!(!error.to_string().contains("file:///"));
+        server.await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn invalid_video_metadata_never_becomes_a_provider_request() {
+    struct LegacyReader(Value);
+    #[async_trait]
+    impl Reader for LegacyReader {
+        async fn sample(&self, _: &str, _: &str, call: Option<&Value>) -> Result<Value> {
+            assert_eq!(call.unwrap()["type"], "video_metadata_call");
+            Ok(self.0.clone())
+        }
+    }
+    for output in [
+        json!("private diagnostic"),
+        json!({"width":64,"height":48,"has_audio":false}),
+        json!({"width":64,"height":48,"has_audio":true,"source_fps":0,"duration_seconds":2}),
+    ] {
+        let (url, server) = mock(200, done(json!([metadata()]))).await;
+        let stream = SUBMITTER
+            .scope(
+                Arc::new(LegacyReader(output)),
+                provider(false, url).complete(&input(), &[], "", None),
+            )
+            .await
+            .unwrap();
+        let events = timeout(Duration::from_secs(5), stream.collect::<Vec<_>>())
+            .await
+            .unwrap();
+        let failure = events.last().unwrap().as_ref().unwrap_err().to_string();
+        assert!(failure.contains("video metadata"), "{failure}");
+        assert!(!failure.contains("private") && !failure.contains(CLIP));
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| matches!(
+                    e,
+                    Ok(StreamEvent::ConnectionPhase {
+                        phase: jcode_message_types::ConnectionPhase::SendingRequest
+                    })
+                ))
+                .count(),
+            1
+        );
         server.await.unwrap();
     }
 }

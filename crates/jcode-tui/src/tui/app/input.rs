@@ -452,6 +452,13 @@ pub(super) fn parse_dropped_paths(text: &str) -> Option<Vec<PathBuf>> {
 }
 
 pub(super) fn handle_text_paste(app: &mut App, text: String) {
+    if app.pending_login.is_none()
+        && app.input.trim().is_empty()
+        && let Some(warning) = crate::provider_catalog::chat_key_warning(&text)
+    {
+        app.reject_chat_key(warning);
+        return;
+    }
     crate::logging::info(&format!(
         "Text paste: {} chars, {} lines",
         text.len(),
@@ -1469,6 +1476,10 @@ impl App {
             // campaign ownership is migrated as well.
             return self.schedule_overnight_poke_followup_if_needed();
         }
+        if self.poke_timing.guard.stopped(&self.session.messages) {
+            self.push_display_message(DisplayMessage::system(crate::todo::TOOL_FREE_POKE_NOTICE));
+            return false;
+        }
         self.schedule_auto_poke_followup_after_response(final_response_delivered)
             || (!self.all_open_todos_are_paused()
                 && self.schedule_overnight_poke_followup_if_needed())
@@ -1818,10 +1829,7 @@ impl App {
         self.push_display_message(DisplayMessage::system(
             crate::todo::followup::incomplete_poke_notice(incomplete.len()),
         ));
-        // Auto-poke previously had no log trail, so a continuation that was
-        // queued but never dispatched looked identical in the logs to a silent
-        // model. Emit a decision line on every arm so the queue -> send handoff
-        // can be correlated with "Sending queued continuation message".
+        // Match this decision with the queued continuation dispatch in the log.
         crate::logging::info(&format!(
             "AUTO_POKE_DECISION action=queue_continuation incomplete={} queued_before={} is_processing={} pending_turn={}",
             incomplete.len(),
@@ -2021,11 +2029,7 @@ pub(super) fn route_prompt_to_new_session_local(app: &mut App) -> bool {
 }
 
 pub(super) fn handle_alternate_enter(app: &mut App) {
-    if app.pending_login.is_some() {
-        app.submit_input();
-        return;
-    }
-    if try_queue_command(app) {
+    if app.intercept_login_or_chat_key() || try_queue_command(app) {
         return;
     }
 
@@ -2889,8 +2893,7 @@ pub(super) fn handle_global_control_shortcuts(
 }
 
 pub(super) fn handle_enter(app: &mut App) -> bool {
-    if app.pending_login.is_some() {
-        app.submit_input();
+    if app.intercept_login_or_chat_key() {
         return true;
     }
     promote_dropped_images(app);
@@ -3675,7 +3678,7 @@ impl App {
     /// discarded. Render-only resets intentionally preserve these counters,
     /// so full session clears must call this separately.
     pub(super) fn clear_live_usage_state(&mut self) {
-        self.cost = Default::default();
+        self.replace_usage_state(Default::default());
         self.streaming.response_output.reset();
         self.streaming.streaming_input_tokens = 0;
         self.streaming.streaming_output_tokens = 0;
@@ -3696,8 +3699,7 @@ impl App {
     /// replayed from the top, so everything from the aborted attempt must
     /// disappear or the replay would render duplicated output.
     pub(super) fn rollback_streaming_attempt(&mut self) {
-        self.streaming.response_output.reset();
-        self.mark_stream_usage_call_boundary();
+        self.rollback_usage_attempt();
         self.stream_buffer.clear();
         self.clear_streaming_render_state();
         self.streaming_tool_calls.clear();
@@ -3787,28 +3789,40 @@ impl App {
     ) {
         // A cumulative provider snapshot replaces the preview.
         self.streaming.response_output.unreported_bytes = 0;
-        let delta = if output_tokens >= *call_output_tokens_seen {
-            output_tokens - *call_output_tokens_seen
-        } else {
-            // Usage snapshots should be monotonic within one API call. If they are not,
-            // treat this as a reset and count the full value once.
-            output_tokens
-        };
-        if self.streaming.streaming_tps_collect_output {
-            self.streaming.streaming_total_output_tokens += delta;
-            if delta > 0 {
+        let previous = std::mem::replace(call_output_tokens_seen, output_tokens);
+        if self.streaming.streaming_tps_collect_output && !self.streaming.streaming_tps_incomplete {
+            let call = &mut self.cost.remote_call;
+            call.tps_timed = true;
+            let (prior, hidden) = *call.tps_base.get_or_insert((
+                self.streaming.streaming_total_output_tokens,
+                if previous <= output_tokens {
+                    previous
+                } else {
+                    0
+                },
+            ));
+            let Some(total) = prior.checked_add(output_tokens.saturating_sub(hidden)) else {
+                call.tps_overflow = true;
+                return;
+            };
+            call.tps_overflow = false;
+            if self.streaming.streaming_total_output_tokens != total {
+                self.streaming.streaming_total_output_tokens = total;
                 self.snapshot_streaming_tps();
             }
         }
-        *call_output_tokens_seen = output_tokens;
     }
 
     /// Submit input - just sets up message and flags, processing happens in next loop iteration
     pub(super) fn submit_input(&mut self) {
-        let command = expand_paste_placeholders(self, &self.input)
-            .trim()
-            .to_string();
-        if !super::commands_cloud::check_cloud_handoff_input(self, &command) {
+        let command = expand_paste_placeholders(self, &self.input);
+        if self.pending_login.is_none()
+            && let Some(warning) = crate::provider_catalog::chat_key_warning(&command)
+        {
+            self.reject_chat_key(warning);
+            return;
+        }
+        if !super::commands_cloud::check_cloud_handoff_input(self, command.trim()) {
             return;
         }
         if self.cloud_handoff_blocks_work()
@@ -4070,19 +4084,7 @@ impl App {
         self.thinking_prefix_emitted = false;
         self.thinking_buffer.clear();
         self.streaming_tool_calls.clear();
-        self.streaming.streaming_input_tokens = 0;
-        self.streaming.streaming_output_tokens = 0;
-        self.streaming.streaming_cache_read_tokens = None;
-        self.streaming.streaming_cache_creation_tokens = None;
-        self.kv_cache.current_api_usage_recorded = false;
-        self.upstream_provider = None;
-        self.status_detail = None;
-        self.streaming.streaming_tps_start = None;
-        self.streaming.streaming_tps_elapsed = Duration::ZERO;
-        self.streaming.streaming_tps_collect_output = false;
-        self.streaming.streaming_total_output_tokens = 0;
-        self.streaming.streaming_tps_observed_output_tokens = 0;
-        self.streaming.streaming_tps_observed_elapsed = Duration::ZERO;
+        self.begin_inline_turn_usage();
         self.processing_started = Some(Instant::now());
         self.start_visible_turn();
         self.pending_turn = true;
@@ -4150,19 +4152,7 @@ impl App {
             self.thinking_prefix_emitted = false;
             self.thinking_buffer.clear();
             self.streaming_tool_calls.clear();
-            self.streaming.streaming_input_tokens = 0;
-            self.streaming.streaming_output_tokens = 0;
-            self.streaming.streaming_cache_read_tokens = None;
-            self.streaming.streaming_cache_creation_tokens = None;
-            self.kv_cache.current_api_usage_recorded = false;
-            self.upstream_provider = None;
-            self.status_detail = None;
-            self.streaming.streaming_tps_start = None;
-            self.streaming.streaming_tps_elapsed = Duration::ZERO;
-            self.streaming.streaming_tps_collect_output = false;
-            self.streaming.streaming_total_output_tokens = 0;
-            self.streaming.streaming_tps_observed_output_tokens = 0;
-            self.streaming.streaming_tps_observed_elapsed = Duration::ZERO;
+            self.begin_inline_turn_usage();
             self.processing_started = Some(Instant::now());
             self.start_queued_turn_timing(&messages);
             self.is_processing = true;

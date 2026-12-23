@@ -7,6 +7,51 @@ use serde_json::json;
 
 const END: &str = "data: {\"type\":\"end\",\"status\":\"200 OK\",\"body\":\"done\"}\n\n";
 
+#[test]
+fn interleave_relay_preserves_roles_and_accepts_legacy_snapshots() {
+    let mut relay = LiveRelay::default();
+    let events = serde_json::from_value(json!([
+        {"kind":"interleaved", "content":"same", "display_role":"background_task"},
+        {"kind":"interleaved", "content":"same", "display_role":"user", "client_ids":["a"]},
+        {"kind":"interleaved", "content":"same"}
+    ]))
+    .unwrap();
+    let snapshot = LiveTurnProgress {
+        events,
+        ..Default::default()
+    };
+    let received = relay.progress(Progress::Snapshot(snapshot.clone()), "s");
+    let roles = received
+        .iter()
+        .map(|event| {
+            let S::SoftInterruptRelayed {
+                content,
+                display_role,
+                client_ids,
+                local_attachments,
+            } = event
+            else {
+                panic!("not an interleave")
+            };
+            assert_eq!(content, "same");
+            assert!(local_attachments.0.is_empty());
+            (
+                display_role.as_deref(),
+                client_ids.first().map(String::as_str),
+            )
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        roles,
+        [
+            (Some("background_task"), None),
+            (Some("user"), Some("a")),
+            (None, None)
+        ]
+    );
+    assert!(relay.progress(Progress::Snapshot(snapshot), "s").is_empty());
+}
+
 #[tokio::test]
 async fn live_account_poll_cannot_be_rolled_back_by_buffered_sse() {
     let mut relay = LiveRelay::default();
@@ -28,9 +73,16 @@ async fn live_account_poll_cannot_be_rolled_back_by_buffered_sse() {
     );
     let (tx, mut rx) = progress_channel();
     let mut observed = false;
-    read_turn_events(Cursor::new(wire), Some(&tx), &mut observed, async {}, false)
-        .await
-        .unwrap();
+    read_turn_events(
+        Cursor::new(wire),
+        Some(&tx),
+        &mut observed,
+        &mut ProgressOffset::default(),
+        async {},
+        false,
+    )
+    .await
+    .unwrap();
     assert!(!observed, "identity alone is not replayable content");
     assert!(relay.progress(rx.recv().await.unwrap(), "s").is_empty());
     assert!(relay.progress(rx.recv().await.unwrap(), "s").is_empty());
@@ -79,10 +131,16 @@ async fn long_sse_stream_queues_only_new_payload_and_backpressures_the_reader() 
     let (tx, mut rx) = progress_channel();
     let read = async move {
         let mut observed = false;
-        let (_, body) =
-            read_turn_events(Cursor::new(wire), Some(&tx), &mut observed, async {}, false)
-                .await
-                .unwrap();
+        let (_, body) = read_turn_events(
+            Cursor::new(wire),
+            Some(&tx),
+            &mut observed,
+            &mut ProgressOffset::default(),
+            async {},
+            false,
+        )
+        .await
+        .unwrap();
         assert!(observed);
         assert_eq!(body, "done");
     };
@@ -170,6 +228,55 @@ fn poll_sse_and_receipt_overlap_emit_each_tool_fragment_once_until_handoff() {
 }
 
 #[tokio::test]
+async fn interrupted_frames_preserve_separate_wire_and_render_positions() {
+    let (tx, mut rx) = progress_channel();
+    let mut offset = ProgressOffset::default();
+    let mut observed = false;
+    let wire = format!(
+        "data: {}\n\ndata: {}\n",
+        json!({"type":"progress", "text":"π", "events":[
+        {"kind":"future_display_event"}, {"kind":"text","text":"π"}]}),
+        json!({"type":"progress", "text":"not delivered"})
+    );
+    read_turn_events(
+        Cursor::new(wire),
+        Some(&tx),
+        &mut observed,
+        &mut offset,
+        async {},
+        true,
+    )
+    .await
+    .unwrap_err();
+    assert!(observed);
+    assert_eq!(offset.request_header().as_deref(), Some("2:2"));
+    let mut relay = LiveRelay::default();
+    let mut render = |p| relay.progress(p, "test");
+    assert!(matches!(&render(rx.try_recv().unwrap())[..], [S::TextDelta(text)] if text == "π"));
+    assert!(rx.try_recv().is_err());
+    let tool = L::ToolExec { id: "x".into() };
+    let suffix = LiveTurnProgress {
+        events: vec![tool.clone()],
+        ..Default::default()
+    };
+    assert!(matches!(&render(offset.delta(suffix,true))[..], [S::ToolUseEndFor {id}] if id=="x"));
+    assert_eq!(offset.request_header().as_deref(), Some("3:2"));
+    // If an old owner returns a complete prefix the positions are replaced,
+    // not added. Tool events that were already rendered do not appear twice.
+    let full = LiveTurnProgress {
+        text: "π!".into(),
+        events: vec![
+            L::Text { text: "π".into() },
+            tool,
+            L::Text { text: "!".into() },
+        ],
+        ..Default::default()
+    };
+    assert!(matches!(&render(offset.snapshot(full))[..], [S::TextDelta(text)] if text=="!"));
+    assert_eq!(offset.request_header().as_deref(), Some("3:3"));
+}
+
+#[tokio::test]
 async fn legacy_text_overlap_and_sparse_frame_state_survive_sse_and_receipt() {
     let mut relay = LiveRelay::default();
     let snapshot = |text: &str| {
@@ -186,18 +293,23 @@ async fn legacy_text_overlap_and_sparse_frame_state_survive_sse_and_receipt() {
     ).to_owned() + END;
     let (tx, mut rx) = progress_channel();
     let mut observed = false;
-    read_turn_events(Cursor::new(wire), Some(&tx), &mut observed, async {}, false)
-        .await
-        .unwrap();
+    read_turn_events(
+        Cursor::new(wire),
+        Some(&tx),
+        &mut observed,
+        &mut ProgressOffset::default(),
+        async {},
+        false,
+    )
+    .await
+    .unwrap();
     for i in 0..3 {
         out.extend(relay.progress(rx.try_recv().unwrap(), "test"));
         assert_eq!(relay.worker_live.contains_key("w"), i < 2);
     }
     out.extend(relay.progress(snapshot("aé!z"), "test"));
     assert!(matches!(&out[..], [
-        S::TextDelta(a), S::TokenUsage { input_tokens: Some(42), .. }, S::TextDelta(b),
-        S::TokenUsage { input_tokens: Some(42), output_tokens: Some(7), .. },
-        S::TokenUsage { input_tokens: Some(42), output_tokens: Some(7), .. }, S::TextDelta(c)
+        S::TextDelta(a), S::TextDelta(b), S::TextDelta(c)
     ] if a == "aé" && b == "!" && c == "z"));
     assert_eq!(relay.final_rest("aé!z.".into()), ".");
 }

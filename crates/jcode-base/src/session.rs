@@ -11,7 +11,7 @@ mod streaming;
 mod window_closures;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::Path;
 pub use streaming::StreamingGuard;
 pub use window_closures::{clear_window_closed, recent_window_closures, record_window_closed};
@@ -27,11 +27,13 @@ mod maintenance;
 mod memory_profile;
 mod model;
 mod parallel_messages;
+pub use parallel_messages::enable_daemon_snapshot_sharing;
 mod persistence;
 pub mod prewarm;
 mod reload_handoff;
 mod render;
 mod storage_paths;
+mod usage;
 pub use crash::{
     CrashedSessionsInfo, detect_crashed_sessions, find_recent_crashed_sessions,
     find_session_by_name_or_id, recover_crashed_sessions, recover_crashed_sessions_by_ids,
@@ -51,11 +53,13 @@ use model::SESSION_CONTEXT_PREFIX;
 pub use model::{StoredReplayEvent, StoredReplayEventKind};
 pub use render::{
     RenderedCompactedHistoryInfo, RenderedImage, RenderedImageAnchor, RenderedImageSource,
-    RenderedMessage, has_rendered_images, is_attached_image_label_text, last_user_prompt,
-    render_images, render_messages, render_messages_and_images,
-    render_messages_and_images_with_compacted_history, summarize_tool_calls,
+    RenderedMessage, RenderedVideoBudget, has_rendered_images, is_attached_image_label_text,
+    last_user_prompt, render_images, render_messages, render_messages_and_images,
+    render_messages_and_images_with_compacted_history, render_messages_and_media,
+    summarize_tool_calls,
 };
 pub use storage_paths::session_journal_path_from_snapshot;
+pub use usage::stored_token_usage;
 pub(crate) mod resume_cache;
 pub use reload_handoff::{
     has_reload_handoff, prune_expired_reload_handoffs, remove_reload_handoff, save_reload_handoff,
@@ -68,6 +72,7 @@ pub use {jcode_session_types::prompt_title, persistence::drain_saves_for_shutdow
 
 #[path = "session/message_helpers.rs"]
 mod message_helpers;
+pub(crate) use message_helpers::display_role;
 pub use message_helpers::{derive_session_provider_key, is_scheduled_task_message};
 use message_helpers::{
     is_visible_conversation_message, message_has_tool_image, stored_messages_to_messages,
@@ -75,6 +80,10 @@ use message_helpers::{
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Session {
     pub id: String,
+    /// Set before the first snapshot, never changed by journal updates.
+    /// Even without visible messages the phone needs this session's metadata.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub created_from_phone: bool,
     pub parent_id: Option<String>,
     pub title: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -91,6 +100,10 @@ pub struct Session {
     /// Durable logical input turn identity for per-route usage deduplication.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model_usage_turn_id: Option<String>,
+    /// IDs of messages followed by an accepted response with no history row.
+    /// Use IDs, not positions, so rewinds and replacements cannot move a gap.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    omitted_response_after: BTreeSet<String>,
     /// Persisted compacted-view state so reload/resume can continue using the
     /// active summary + recent tail instead of re-sending the full transcript.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -115,6 +128,9 @@ pub struct Session {
     /// A label alone (including in older snapshots) never grants permission.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub allow_account_failover: bool,
+    /// A first-run model default, independent of consent to change accounts.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub allow_model_fallback: bool,
     /// Provider reasoning/thinking effort for this session (e.g., OpenAI low|medium|high|xhigh).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_effort: Option<String>,
@@ -215,6 +231,8 @@ fn uncached_provider_messages() -> PersistVectorMode {
 struct SessionStartupStub {
     id: String,
     #[serde(default)]
+    created_from_phone: bool,
+    #[serde(default)]
     parent_id: Option<String>,
     #[serde(default)]
     title: Option<String>,
@@ -224,6 +242,8 @@ struct SessionStartupStub {
     system_prompt: Option<String>,
     #[serde(default)]
     tool_allowlist: Option<Vec<String>>,
+    #[serde(default)]
+    omitted_response_after: BTreeSet<String>,
     created_at: DateTime<Utc>,
     updated_at: DateTime<Utc>,
     #[serde(default)]
@@ -238,6 +258,8 @@ struct SessionStartupStub {
     route_api_method: Option<String>,
     #[serde(default)]
     allow_account_failover: bool,
+    #[serde(default)]
+    allow_model_fallback: bool,
     #[serde(default)]
     reasoning_effort: Option<String>,
     #[serde(default)]
@@ -331,9 +353,11 @@ fn current_runtime_label() -> Option<String> {
 impl Session {
     fn session_from_startup_stub(stub: SessionStartupStub) -> Self {
         let mut session = Self::create_with_id(stub.id, stub.parent_id, stub.title);
+        session.created_from_phone = stub.created_from_phone;
         session.custom_title = stub.custom_title;
         session.system_prompt = stub.system_prompt;
         session.tool_allowlist = stub.tool_allowlist;
+        session.omitted_response_after = stub.omitted_response_after;
         session.created_at = stub.created_at;
         session.updated_at = stub.updated_at;
         session.compaction = stub.compaction;
@@ -342,6 +366,7 @@ impl Session {
         session.model = stub.model;
         session.route_api_method = stub.route_api_method;
         session.allow_account_failover = stub.allow_account_failover;
+        session.allow_model_fallback = stub.allow_model_fallback;
         session.reasoning_effort = stub.reasoning_effort;
         session.context_cap = stub.context_cap;
         session.subagent_model = stub.subagent_model;
@@ -374,9 +399,11 @@ impl Session {
 
     fn session_from_remote_startup_snapshot(snapshot: RemoteStartupSessionSnapshot) -> Self {
         let mut session = Self::create_with_id(snapshot.id, snapshot.parent_id, snapshot.title);
+        session.created_from_phone = snapshot.created_from_phone;
         session.custom_title = snapshot.custom_title;
         session.system_prompt = snapshot.system_prompt;
         session.tool_allowlist = snapshot.tool_allowlist;
+        session.omitted_response_after = snapshot.omitted_response_after;
         session.created_at = snapshot.created_at;
         session.updated_at = snapshot.updated_at;
         session.messages = snapshot.messages;
@@ -386,6 +413,7 @@ impl Session {
         session.model = snapshot.model;
         session.route_api_method = snapshot.route_api_method;
         session.allow_account_failover = snapshot.allow_account_failover;
+        session.allow_model_fallback = snapshot.allow_model_fallback;
         session.reasoning_effort = snapshot.reasoning_effort;
         session.context_cap = snapshot.context_cap;
         session.subagent_model = snapshot.subagent_model;
@@ -591,10 +619,12 @@ impl Session {
             compaction_unchanged: false,
             provider_session_id: self.provider_session_id.clone(),
             model_usage_turn_id: self.model_usage_turn_id.clone(),
+            omitted_response_after: self.omitted_response_after.clone(),
             provider_key: self.provider_key.clone(),
             route_api_method: self.route_api_method.clone(),
             route_api_method_present: true,
             allow_account_failover: self.allow_account_failover,
+            allow_model_fallback: self.allow_model_fallback,
             model: self.model.clone(),
             reasoning_effort: self.reasoning_effort.clone(),
             context_cap: self.context_cap,
@@ -618,9 +648,33 @@ impl Session {
         }
     }
 
+    pub fn has_serverless_route(&self) -> bool {
+        self.provider_key.as_deref() == Some("serverless")
+            || self
+                .runtime
+                .as_deref()
+                .is_some_and(|runtime| runtime.to_ascii_lowercase().contains("serverless"))
+    }
+
+    /// An idle relay can outlive its window. A later checkpoint or journal
+    /// append belongs to another writer, not to this copy's shutdown path.
+    pub fn relay_storage_changed(&self) -> bool {
+        self.persist_state
+            .relay_version
+            .is_some_and(|saved| prewarm::fingerprint(&self.id) != Some(saved))
+    }
+
     fn reset_persist_state(&mut self, snapshot_exists: bool) {
         self.persist_state = SessionPersistState {
             snapshot_exists,
+            relay_version: if snapshot_exists
+                && !self.externally_stored
+                && self.has_serverless_route()
+            {
+                prewarm::fingerprint(&self.id)
+            } else {
+                None
+            },
             messages_len: self.messages.len(),
             env_snapshots_len: self.env_snapshots.len(),
             memory_injections_len: self.memory_injections.len(),
@@ -801,10 +855,14 @@ impl Session {
         }
         self.provider_session_id = meta.provider_session_id;
         self.model_usage_turn_id = meta.model_usage_turn_id;
+        // An older writer's metadata must not clear known coverage gaps.
+        self.omitted_response_after
+            .extend(meta.omitted_response_after);
         self.provider_key = meta.provider_key;
         if meta.route_api_method_present {
             self.route_api_method = meta.route_api_method;
             self.allow_account_failover = meta.allow_account_failover;
+            self.allow_model_fallback = meta.allow_model_fallback;
         }
         self.model = meta.model;
         self.reasoning_effort = meta.reasoning_effort;
@@ -848,6 +906,7 @@ impl Session {
         let is_debug = default_is_test_session();
         let mut session = Self {
             id: session_id,
+            created_from_phone: false,
             parent_id,
             title,
             custom_title: None,
@@ -857,12 +916,14 @@ impl Session {
             system_prompt: None,
             tool_allowlist: None,
             model_usage_turn_id: None,
+            omitted_response_after: BTreeSet::new(),
             compaction: None,
             provider_session_id: None,
             provider_key: None,
             model: None,
             route_api_method: None,
             allow_account_failover: false,
+            allow_model_fallback: false,
             reasoning_effort: None,
             context_cap: None,
             subagent_model: None,
@@ -1132,6 +1193,23 @@ request in this new forked session, using the inherited conversation only as con
         self.sync_internal_presence_flag();
     }
 
+    /// A viewer leaving an older daemon must not overwrite a simultaneous
+    /// owner's marker, even a malformed marker or one with our own PID.
+    pub fn claim_relay_presence(&self) -> anyhow::Result<()> {
+        use std::io::Write;
+        anyhow::ensure!(!self.externally_stored, "Expected a local relay snapshot");
+        let dir = active_pids_dir().ok_or_else(|| anyhow::anyhow!("Missing presence directory"))?;
+        std::fs::create_dir_all(&dir)?;
+        anyhow::ensure!(
+            std::fs::symlink_metadata(&dir)?.is_dir(),
+            "Invalid presence directory"
+        );
+        let mut marker = std::fs::File::create_new(dir.join(&self.id))?;
+        write!(marker, "{}", std::process::id())?;
+        self.sync_internal_presence_flag();
+        Ok(())
+    }
+
     /// Mark session as active for a specific PID
     pub fn mark_active_with_pid(&mut self, pid: u32) {
         self.status = SessionStatus::Active;
@@ -1238,39 +1316,6 @@ request in this new forked session, using the inherited conversation only as con
             }
         }
         redacted
-    }
-
-    pub fn token_usage_totals(&self) -> crate::protocol::TokenUsageTotals {
-        let mut totals = crate::protocol::TokenUsageTotals {
-            cache_prompt_tokens: Some(0),
-            ..Default::default()
-        };
-        for message in &self.messages {
-            let Some(usage) = message.token_usage.as_ref() else {
-                continue;
-            };
-            totals.messages_with_token_usage = totals.messages_with_token_usage.saturating_add(1);
-            totals.input_tokens = totals.input_tokens.saturating_add(usage.input_tokens);
-            totals.output_tokens = totals.output_tokens.saturating_add(usage.output_tokens);
-            if usage.cache_read_input_tokens.is_some()
-                || usage.cache_creation_input_tokens.is_some()
-            {
-                totals.cache_prompt_tokens = totals
-                    .cache_prompt_tokens
-                    .zip(usage.prompt_tokens)
-                    .map(|(total, prompt)| total.saturating_add(prompt));
-                totals.cache_reported_input_tokens = totals
-                    .cache_reported_input_tokens
-                    .saturating_add(usage.input_tokens);
-            }
-            totals.cache_read_input_tokens = totals
-                .cache_read_input_tokens
-                .saturating_add(usage.cache_read_input_tokens.unwrap_or(0));
-            totals.cache_creation_input_tokens = totals
-                .cache_creation_input_tokens
-                .saturating_add(usage.cache_creation_input_tokens.unwrap_or(0));
-        }
-        totals
     }
 
     pub fn add_message(
@@ -1401,6 +1446,28 @@ request in this new forked session, using the inherited conversation only as con
         self.messages = messages;
         self.mark_memory_profile_dirty();
         self.mark_messages_full_dirty();
+    }
+
+    /// Copy the live transcript into a child, not the parent's rewind-only gaps.
+    pub fn inherit_history(&mut self, parent: &Self) {
+        self.replace_messages(parent.messages.clone());
+        self.compaction = parent.compaction.clone();
+        self.omitted_response_after.clear();
+        if !parent.omitted_response_after.is_empty() {
+            for msg in &parent.messages {
+                if parent.has_omitted_response_after(&msg.id) {
+                    self.omitted_response_after.insert(msg.id.clone());
+                }
+            }
+        }
+    }
+
+    /// Recovery assigns a fresh ID, so move the gap with the surviving row.
+    pub fn add_recovered_message(&mut self, source: &Self, msg: StoredMessage) {
+        let id = self.add_message_ext(msg.role, msg.content, msg.tool_duration_ms, msg.token_usage);
+        if source.has_omitted_response_after(&msg.id) {
+            self.omitted_response_after.insert(id);
+        }
     }
 
     pub fn truncate_messages(&mut self, len: usize) {
@@ -1648,16 +1715,15 @@ request in this new forked session, using the inherited conversation only as con
         self.provider_messages().to_vec()
     }
 
-    /// Drop heavyweight transcript vectors after remote startup has rendered the
-    /// optimistic local history. The authoritative transcript comes from the
-    /// server once the connection is established, so keeping another owned copy
-    /// in the client only inflates memory during idle remote sessions.
+    /// Keep only the client's metadata stub after rendering local history or
+    /// saving authoritative metadata. The server owns the transcript. Release
+    /// the backing allocations too, since the stub will not refill them.
     pub fn strip_transcript_for_remote_client(&mut self) {
-        self.messages.clear();
+        self.messages = Vec::new();
         self.compaction = None;
-        self.env_snapshots.clear();
-        self.memory_injections.clear();
-        self.replay_events.clear();
+        self.env_snapshots = Vec::new();
+        self.memory_injections = Vec::new();
+        self.replay_events = Vec::new();
         self.rebuild_memory_profile_cache();
         self.reset_provider_messages_cache();
         self.reset_persist_state(true);

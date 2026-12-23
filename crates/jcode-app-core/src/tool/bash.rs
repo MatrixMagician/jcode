@@ -26,12 +26,13 @@ use tokio::process::Command as TokioCommand;
 
 const MAX_OUTPUT_LEN: usize = 30000;
 const DEFAULT_TIMEOUT_MS: u64 = 120000;
+pub(super) const MAX_FOREGROUND_TIMEOUT_MS: u64 = 600_000;
 const PROGRESS_MARKER_PREFIX: &str = "JCODE_PROGRESS ";
 const CHECKPOINT_MARKER_PREFIX: &str = "JCODE_CHECKPOINT ";
-const BASH_TOOL_DESCRIPTION: &str = "Run Bash commands for builds, tests, Git, and other shell tasks. \
-    Use agentgrep for code and file searches. Keep output focused.";
-const WINDOWS_SHELL_TOOL_DESCRIPTION: &str = "Run Windows commands using cmd.exe syntax, not Bash. \
-    Use agentgrep for code and file searches. Keep output focused.";
+const BASH_TOOL_DESCRIPTION: &str =
+    "Run Bash commands. Use agentgrep for code and file searches. Keep output focused.";
+const WINDOWS_SHELL_TOOL_DESCRIPTION: &str =
+    "Run cmd.exe, not Bash. Use agentgrep for code/file searches. Keep output focused.";
 
 #[cfg(unix)]
 fn shell_single_quote(value: &str) -> String {
@@ -80,6 +81,13 @@ fn timeout_message(timeout_ms: u64) -> String {
         );
     }
     msg
+}
+
+/// Keep admission in the runtime and actual foreground execution in sync.
+pub(super) fn foreground_timeout_ms(requested: Option<u64>) -> u64 {
+    requested
+        .unwrap_or(DEFAULT_TIMEOUT_MS)
+        .min(MAX_FOREGROUND_TIMEOUT_MS)
 }
 
 /// Timeout applied to a background command.
@@ -726,9 +734,11 @@ fn build_shell_command(cmd_str: &str) -> TokioCommand {
     {
         let mut cmd = TokioCommand::new("bash");
         cmd.arg("-c").arg(cmd_str);
-        configure_tool_scratch(&mut cmd);
         configure_non_interactive(&mut cmd);
         jcode_env::apply_tokio(&mut cmd);
+        // A restored TMPDIR can be explicitly unset in the overlay. Apply
+        // the selected per-command scratch directory after that overlay.
+        configure_tool_scratch(&mut cmd);
         cmd
     }
 }
@@ -764,10 +774,10 @@ fn build_detached_shell_wrapper(command: &str) -> StdCommand {
         .env("JCODE_RELOAD_DETACH_COMMAND", command)
         .envs(NON_INTERACTIVE_ENV.iter().copied())
         .env_remove("SSH_ASKPASS");
+    jcode_env::apply(&mut cmd);
     if let Some(dir) = tool_scratch_dir() {
         cmd.env("TMPDIR", &dir).env("JCODE_SCRATCH_DIR", dir);
     }
-    jcode_env::apply(&mut cmd);
     cmd
 }
 
@@ -788,11 +798,31 @@ fn format_command_output(mut output: String, exit_code: Option<i32>) -> String {
     }
 }
 
+/// Carry the process status separately from arbitrary stdout. In particular,
+/// a successful RPC can have a nonzero exit or have ended on a signal.
+fn command_receipt(output: String, code: Option<i32>) -> ToolOutput {
+    let empty = output.trim().is_empty();
+    let mut text = format_command_output(output, code);
+    if code.is_none() {
+        if empty {
+            text.clear();
+        } else {
+            text.push_str("\n\n");
+        }
+        text.push_str("Command terminated without an exit code.");
+    }
+    ToolOutput::new(text).with_metadata(json!({"exit_code": code}))
+}
+
 #[cfg(test)]
 #[path = "bash_utf8_truncation_tests.rs"]
 mod utf8_truncation_tests;
 
 pub struct BashTool;
+
+// Set only around authenticated device calls. Never infer this from a
+// caller-supplied session ID or a process-wide worker switch.
+tokio::task_local! { pub(super) static SHARED_DEVICE_CALL: (); }
 
 impl BashTool {
     pub fn new() -> Self {
@@ -882,6 +912,10 @@ impl Tool for BashTool {
         }
 
         if run_in_background {
+            anyhow::ensure!(
+                SHARED_DEVICE_CALL.try_with(|_| ()).is_err(),
+                "Shared background commands must be managed by the runtime"
+            );
             return self.execute_background(params, ctx).await;
         }
 
@@ -927,15 +961,17 @@ impl BashTool {
         params: &BashInput,
         ctx: &ToolContext,
     ) -> Result<ToolOutput> {
+        let timeout_ms = foreground_timeout_ms(params.timeout);
+        let timeout_duration = Duration::from_millis(timeout_ms);
+        // Local execution has no wire budget or async worker admission.
+        let _ = super::codemode::bash_start_deadline(timeout_duration)?;
+        let shared = SHARED_DEVICE_CALL.try_with(|_| ()).is_ok();
         #[cfg(unix)]
-        if self.supports_reload_persistence(ctx) {
+        if !shared && self.supports_reload_persistence(ctx) {
             return self
-                .execute_reload_persistable_foreground(params, ctx)
+                .execute_reload_persistable_foreground(params, ctx, timeout_ms)
                 .await;
         }
-
-        let timeout_ms = params.timeout.unwrap_or(DEFAULT_TIMEOUT_MS).min(600000);
-        let timeout_duration = Duration::from_millis(timeout_ms);
 
         let mut command = build_shell_command(&params.command);
         command.envs(cloud_command_environment(ctx.working_dir.as_deref())?);
@@ -968,6 +1004,36 @@ impl BashTool {
         let stdout_progress = std::sync::Arc::clone(&promoted_progress);
         let stderr_progress = std::sync::Arc::clone(&promoted_progress);
 
+        let finish = move |mut stdout: String, stderr: String, code| {
+            if !stdout.is_empty() && !stderr.is_empty() {
+                stdout.push('\n');
+            }
+            stdout.push_str(&stderr);
+            command_receipt(stdout, code).with_title(title_for_work)
+        };
+
+        if shared {
+            // No detached JoinHandle or local background promotion. Cancel,
+            // disconnect and timeout all drop this work. Drain before wait so
+            // the group leader's PID cannot be recycled while the guard is live.
+            drop(stdin_handle);
+            let work = async {
+                #[cfg(unix)]
+                let mut group = ProcessGroupKillGuard::new(child.id());
+                let (stdout, stderr) = tokio::join!(
+                    collect_output_reporting_progress(stdout_handle, stdout_progress),
+                    collect_output_reporting_progress(stderr_handle, stderr_progress),
+                );
+                let status = child.wait().await;
+                #[cfg(unix)]
+                group.disarm();
+                Ok(finish(stdout, stderr, status?.code()))
+            };
+            return tokio::time::timeout(timeout_duration, work)
+                .await
+                .map_err(|_| anyhow::anyhow!("Shared command timed out and was stopped"))?;
+        }
+
         // Run the command (read stdout/stderr, service stdin, wait for exit) in a
         // dedicated task so that, if it exceeds the foreground timeout, we can hand
         // the still-running task off to the background manager instead of killing it.
@@ -992,18 +1058,7 @@ impl BashTool {
                 let stdout = stdout_task.await.unwrap_or_default();
                 let stderr = stderr_task.await.unwrap_or_default();
 
-                let mut output = String::new();
-                if !stdout.is_empty() {
-                    output.push_str(&stdout);
-                }
-                if !stderr.is_empty() {
-                    if !output.is_empty() {
-                        output.push('\n');
-                    }
-                    output.push_str(&stderr);
-                }
-                let output = format_command_output(output, status.code());
-                Ok(ToolOutput::new(output).with_title(title_for_work))
+                Ok(finish(stdout, stderr, status.code()))
             });
 
         match tokio::time::timeout(timeout_duration, &mut work_handle).await {
@@ -1078,8 +1133,8 @@ impl BashTool {
         &self,
         params: &BashInput,
         ctx: &ToolContext,
+        timeout_ms: u64,
     ) -> Result<ToolOutput> {
-        let timeout_ms = params.timeout.unwrap_or(DEFAULT_TIMEOUT_MS).min(600000);
         let timeout_duration = Duration::from_millis(timeout_ms);
         let started_at = Utc::now().to_rfc3339();
         let started = Instant::now();
@@ -1112,14 +1167,12 @@ impl BashTool {
                     .unwrap_or_default();
                 let _ = tokio::fs::remove_file(&info.output_file).await;
                 let _ = tokio::fs::remove_file(&info.status_file).await;
-                return Ok(
-                    ToolOutput::new(format_command_output(output, status.code())).with_title(
-                        params
-                            .intent
-                            .clone()
-                            .unwrap_or_else(|| params.command.clone()),
-                    ),
-                );
+                return Ok(command_receipt(output, status.code()).with_title(
+                    params
+                        .intent
+                        .clone()
+                        .unwrap_or_else(|| params.command.clone()),
+                ));
             }
 
             if started.elapsed() >= timeout_duration {

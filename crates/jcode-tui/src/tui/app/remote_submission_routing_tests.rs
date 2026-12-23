@@ -1,4 +1,5 @@
 use super::*;
+use crossterm::event::{KeyCode, KeyModifiers};
 
 #[test]
 fn remote_multiple_known_slash_commands_use_the_local_command_boundary() {
@@ -78,6 +79,7 @@ fn remote_improve_on_a_session_the_daemon_has_not_saved_yet_does_not_fail() {
                 expanded: "/improve".to_string(),
                 images: vec![],
             },
+            true,
         ),
     )
     .expect("/improve on an unsaved remote session must not error out of the TUI");
@@ -94,4 +96,63 @@ fn remote_improve_on_a_session_the_daemon_has_not_saved_yet_does_not_fail() {
         !crate::session::session_exists(&session_id),
         "the client must not create the daemon-owned session file"
     );
+}
+
+#[test]
+fn remote_loop_mode_survives_an_interruption_before_the_daemons_first_save() {
+    use crate::protocol::ServerEvent;
+    use crate::session::{Session, SessionImproveMode};
+
+    let _guard = crate::storage::lock_test_env();
+    let rt = tokio::runtime::Runtime::new().expect("runtime");
+    let _rt_guard = rt.enter();
+    let mut daemon = Session::create(None, None);
+    let mut app = create_test_app();
+    app.is_remote = true;
+    app.remote_session_id = Some(daemon.id.clone());
+    let mut remote = crate::tui::backend::RemoteConnection::dummy();
+    remote.mark_history_loaded();
+    app.input = "/improve".into();
+    rt.block_on(app.handle_remote_key(KeyCode::Enter, KeyModifiers::NONE, &mut remote))
+        .unwrap();
+    app.handle_server_event(ServerEvent::Interrupted, &mut remote);
+    assert!(!crate::session::session_exists(&daemon.id));
+
+    daemon.save_prepared().unwrap();
+    app.handle_server_event(ServerEvent::Interrupted, &mut remote);
+    assert_eq!(
+        Session::load(&daemon.id).unwrap().improve_mode,
+        Some(SessionImproveMode::ImproveRun)
+    );
+}
+
+#[test]
+fn remote_save_on_a_session_the_daemon_has_not_saved_yet_reaches_the_daemon() {
+    use tokio::io::AsyncBufReadExt;
+
+    let _guard = crate::storage::lock_test_env();
+    let rt = tokio::runtime::Runtime::new().expect("runtime");
+    let _rt_guard = rt.enter();
+    let mut app = create_test_app();
+    let session_id = "session_unsaved_bookmark".to_string();
+    app.is_remote = true;
+    app.memory_enabled = false;
+    app.remote_session_id = Some(session_id.clone());
+    let mut remote = crate::tui::backend::RemoteConnection::dummy();
+    remote.mark_history_loaded();
+    let mut peer = tokio::io::BufReader::new(remote.take_dummy_peer().unwrap());
+    app.input = "/save demo".into();
+    let mut line = String::new();
+    rt.block_on(async {
+        app.handle_remote_key(KeyCode::Enter, KeyModifiers::NONE, &mut remote)
+            .await
+            .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(2), peer.read_line(&mut line))
+            .await
+            .expect("the bookmark must reach the daemon")
+            .unwrap();
+    });
+    assert!(line.contains("demo"), "{line}");
+    assert!(app.session.saved);
+    assert!(!crate::session::session_exists(&session_id));
 }

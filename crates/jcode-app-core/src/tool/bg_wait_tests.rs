@@ -1,3 +1,4 @@
+use super::super::ctx;
 use super::*;
 use crate::bus::{
     BackgroundTaskProgress, BackgroundTaskProgressEvent, BackgroundTaskProgressKind,
@@ -34,13 +35,14 @@ async fn multi_wait_wakes_on_checkpoint_and_cancellation_before_recheck() -> Res
     let dir = tempfile::tempdir()?;
     let manager = background::BackgroundTaskManager::with_output_dir(dir.path().into());
     let sid = "bg_multi_wait_events";
+    let ctx = ctx(sid);
     let first = manager.spawn("test", sid, |_| std::future::pending()).await;
     let other = manager
         .spawn("test", "other", |_| std::future::pending())
         .await;
     let ids = [first.task_id, other.task_id];
     let max = Duration::from_secs(30);
-    let mut wait = std::pin::pin!(wait_many(&manager, sid, &ids, max, true, "all"));
+    let mut wait = std::pin::pin!(wait_many(&manager, &ctx, &ids, max, true, "all"));
     until_blocking(sid, &mut wait).await;
     let start = Instant::now();
     manager.update_checkpoint(&ids[1], progress()).await?;
@@ -49,7 +51,7 @@ async fn multi_wait_wakes_on_checkpoint_and_cancellation_before_recheck() -> Res
     assert_eq!(tasks[1].progress, Some(progress()));
     assert!(start.elapsed() < Duration::from_secs(1));
 
-    let mut wait = std::pin::pin!(wait_many(&manager, sid, &ids, max, false, "first_failure"));
+    let mut wait = std::pin::pin!(wait_many(&manager, &ctx, &ids, max, false, "first_failure"));
     until_blocking(sid, &mut wait).await;
     let start = Instant::now();
     assert!(manager.cancel(&ids[1]).await?);
@@ -68,20 +70,21 @@ async fn multi_wait_rechecks_external_status_without_a_signal_and_honors_deadlin
     let owner = background::BackgroundTaskManager::with_output_dir(dir.path().into());
     let reader = background::BackgroundTaskManager::with_output_dir(dir.path().into());
     let sid = "bg_multi_wait_external";
+    let ctx = ctx(sid);
     let task = owner.spawn("test", sid, |_| std::future::pending()).await;
     let mut status = owner.status(&task.task_id).await.unwrap();
     let ids = [task.task_id];
     let start = Instant::now();
     let short = Duration::from_millis(50);
     assert_eq!(
-        wait_many(&reader, sid, &ids, short, false, "all").await?.0,
+        wait_many(&reader, &ctx, &ids, short, false, "all").await?.0,
         "timeout"
     );
     assert!((short..Duration::from_millis(100)).contains(&start.elapsed()));
 
     let mut wait = std::pin::pin!(wait_many(
         &reader,
-        sid,
+        &ctx,
         &ids,
         Duration::from_secs(30),
         false,
@@ -104,9 +107,10 @@ async fn multi_wait_filters_events_and_handles_lag_and_closure() -> Result<()> {
     let sid = "bg_multi_wait_filter";
     let task = manager.spawn("test", sid, |_| std::future::pending()).await;
     let tasks = [manager.status(&task.task_id).await.unwrap()];
-    let (tx, mut rx) = broadcast::channel(2);
+    let source = Bus::new_isolated_for_tests();
+    let mut rx = source.subscribe();
     let send = |session: &str, id: &str| {
-        tx.send(BusEvent::BackgroundTaskProgress(
+        source.publish(BusEvent::BackgroundTaskProgress(
             BackgroundTaskProgressEvent {
                 task_id: id.into(),
                 session_id: session.into(),
@@ -114,8 +118,7 @@ async fn multi_wait_filters_events_and_handles_lag_and_closure() -> Result<()> {
                 display_name: None,
                 progress: progress(),
             },
-        ))
-        .unwrap();
+        ));
     };
     let delay = Duration::from_secs(1);
     send("foreign", &task.task_id);
@@ -128,7 +131,8 @@ async fn multi_wait_filters_events_and_handles_lag_and_closure() -> Result<()> {
     wait_for_task_change(&mut rx, &tasks, false, until).await;
     assert!(Instant::now() >= until);
 
-    for _ in 0..3 {
+    // Overflow the actual 256-slot observer ring.
+    for _ in 0..257 {
         send(sid, "unrelated");
     }
     let until = Instant::now() + delay;
@@ -137,7 +141,7 @@ async fn multi_wait_filters_events_and_handles_lag_and_closure() -> Result<()> {
         Instant::now() < until,
         "lag must trigger an immediate rescan"
     );
-    drop(tx);
+    drop(source);
     wait_for_task_change(&mut rx, &tasks, true, until).await;
     assert!(Instant::now() >= until, "closed bus must not spin");
     assert!(manager.cancel(&task.task_id).await?);

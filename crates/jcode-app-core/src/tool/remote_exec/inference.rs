@@ -85,6 +85,29 @@ impl Callbacks {
     }
 }
 
+pub(super) fn submit(
+    session_id: &str,
+    client_env: &str,
+    prepare: impl FnOnce() -> Frame,
+) -> Result<transport::Request> {
+    const MISSING: &str = "no attached inference worker for session";
+    let (name, client) = {
+        let envs = SESSION_ENVS.lock().unwrap_or_else(|e| e.into_inner());
+        let (name, client) = submitting_slot(envs.get(session_id), client_env)?.context(MISSING)?;
+        (name.to_owned(), client.clone())
+    };
+    // Clone large model contexts outside the registry lock. An old socket can
+    // stay online to drain prior requests, but must not accept a new Infer.
+    let frame = prepare();
+    let envs = SESSION_ENVS.lock().unwrap_or_else(|e| e.into_inner());
+    let (slot, current) = submitting_slot(envs.get(session_id), client_env)?.context(MISSING)?;
+    anyhow::ensure!(name == slot && Arc::ptr_eq(&client, current), MISSING);
+    match client.submit(frame) {
+        Err(_) if !client.online() => anyhow::bail!(MISSING),
+        result => result,
+    }
+}
+
 pub(crate) async fn infer(
     session_id: &str,
     client_env: &str,
@@ -95,14 +118,11 @@ pub(crate) async fn infer(
     callbacks: &Callbacks,
 ) -> Result<EventStream> {
     anyhow::ensure!(!binding.trim().is_empty(), "missing inference binding");
-    let client = submitting_worker(session_id, client_env)?
-        .context("no attached inference worker for session")?;
-    let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
     let callbacks = callbacks.clone();
     // Capture the request before the first poll. Dropping an unused stream
     // cancels its exact RPC as well.
-    let mut request = client.submit(Frame::Infer {
-        id,
+    let mut request = submit(session_id, client_env, || Frame::Infer {
+        id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
         binding: binding.to_owned(),
         messages: messages.to_vec(),
         tools: tools.to_vec(),
@@ -115,9 +135,12 @@ pub(crate) async fn infer(
             let frame = request.recv(CALLBACK_LIMIT).await
                 .context("hosted turn outcome unknown: inference worker disconnected or silent")?;
             match frame {
-                Frame::InferEvent { event, .. } => {
+                Frame::InferEvent { event, input_includes_cache, .. } => {
                     if matches!(*event, StreamEvent::NativeToolCall { .. }) {
                         Err(anyhow::anyhow!("hosted turn outcome unknown: legacy worker cannot return native receipts"))?;
+                    }
+                    if let (StreamEvent::TokenUsage { .. }, Some(inclusive)) = (&*event, input_includes_cache) {
+                        yield StreamEvent::InputIncludesCache(inclusive);
                     }
                     yield *event;
                 }
@@ -270,6 +293,7 @@ mod tests {
             &mut peer,
             Frame::InferEvent {
                 id,
+                input_includes_cache: None,
                 event: Box::new(StreamEvent::TextDelta("hi".into())),
             },
         )

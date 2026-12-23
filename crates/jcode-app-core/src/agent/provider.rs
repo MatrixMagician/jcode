@@ -254,6 +254,12 @@ impl Agent {
         self.session.enable_account_failover(self.provider.as_ref())
     }
 
+    pub(crate) fn enable_account_failover_from_phone(&mut self) -> Result<()> {
+        self.ensure_session_lease()?;
+        self.session
+            .enable_account_failover_from_phone(self.provider.as_ref())
+    }
+
     pub fn set_model(&mut self, model: &str) -> Result<()> {
         self.set_inherited_model(model, None)
     }
@@ -295,10 +301,18 @@ impl Agent {
         selection: &crate::provider::RouteSelection,
         source: crate::provider::ProviderModelSelectionSource,
     ) -> Result<()> {
-        self.provider.set_route_selection(selection)?;
+        if matches!(source, crate::provider::ProviderModelSelectionSource::Auth) {
+            self.provider.set_onboarding_route(selection)?;
+        } else {
+            self.provider.set_route_selection(selection)?;
+        }
+        if let Some(receipts) = self.mobile_receipts.get() {
+            receipts.clear_model();
+        }
         let resolved_model = self.provider.model();
         self.session.provider_key = Some(selection.runtime_key.stable_id());
         self.session.pin_route(selection.api_method.clone());
+        self.session.allow_model_fallback = self.provider.automatic_model_fallback();
         self.session.model = Some(self.provider_model());
         let event = crate::provider::ProviderStateEvent::selected_model(source, resolved_model);
         self.provider_runtime_state.apply(event);
@@ -323,6 +337,14 @@ impl Agent {
         automatic_source: Option<&str>,
     ) -> Result<()> {
         crate::provider::set_model_with_auth_refresh(self.provider.as_ref(), model)?;
+        if let Some(receipts) = self.mobile_receipts.get() {
+            receipts.clear_model();
+        }
+        if self.unresolved_relay_route() {
+            // A successful manual choice replaces the unavailable relay pin,
+            // even when the local provider does not expose an active method.
+            self.session.route_api_method = None;
+        }
         let resolved_model = self.provider.model();
         if let Some(method) = automatic_source {
             self.provider

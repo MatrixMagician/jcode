@@ -145,6 +145,36 @@ running turn total. One turn can make several requests as it uses tools. Replace
 live counters rather than summing events: providers may revise their counts while
 streaming. Older daemons may also repeat the last snapshot at completion.
 
+A remote agent may report only its final provider response. Its `token_usage`
+can include a valid price for **that response**. It does not cover earlier
+requests in the remote loop, so history omits the turn's token and cost totals.
+
+Cache counters are provider-specific. OpenAI includes cache reads in `input`,
+while Anthropic reports reads and writes separately. `cache_write_ttls`, when
+present, splits `cache_creation_input` into `five_minutes` and `one_hour` token
+counts. Do not add those counts to the write total. Missing counters are unknown,
+not zero. If write prices differ by TTL, an aggregate alone is not enough to
+price those writes.
+
+From bridge v1.17, `prompt_tokens` is the full prompt for this request,
+including reads and writes exactly once. Prefer it to inferring the transport
+from a model name. Optional `pricing` describes the same snapshot:
+
+- `{"status":"metered","nanos":"0"}` is an explicit zero estimate. Nanos are
+  billionths of one US dollar, encoded as a decimal string on the **public
+  bridge** and in TypeScript, and exposed as a `u64` in Rust.
+- `{"status":"unpriced"}` means the provider reported no usable price.
+- `{"status":"partial"}` means the snapshot is incomplete or ambiguous.
+  Required numeric fields can contain zero placeholders. Do not price them.
+
+An absent price is not zero. This is an API-equivalent estimate, not a
+subscription bill, provider-reported USD, or an instruction to update a ledger.
+The final receipt can arrive after the text ends. Both SDKs replace the latest
+request's usage, including a terminal partial snapshot. In history,
+`response_stats.prompt_tokens` and `response_stats.metered_cost_nanos` are
+independent turn **totals**. Each requires complete, non-overflowing coverage
+of its metric across all recorded assistant rounds.
+
 By default v1 uses numeric `input` and `output` on `token_usage`, whereas
 `tool_done.output` is text. Dispatch on `ev` before decoding event-specific
 fields. Raw JSON clients that need distinct field names can send
@@ -263,13 +293,15 @@ It does not count as successful completion. If another lane explicitly depends
 on that item, redirect its prerequisite to a replacement or explicitly clear
 that dependency before cancelling (or in the same edit).
 
-The cancellation history for a session lives at `todos/cancellations/<session-id>.json` under `JCODE_HOME`. It contains the item as it was before cancellation, the reason, and the timestamp.
+Cancellation history records the original item, reason, and timestamp under `JCODE_HOME/todos/cancellations/`. Local sessions use `<session-id>.json`. Hosted sessions use `tenants/<tenant>/<session-id>.json`, and gateway swarm workers use `workers/<worker-id>.json`. Sessions with the same name in different tenants have separate histories.
 
 When space is tight, the collapsed pinned todo view prioritizes rows with live workers before showing `+N more`. This is a display choice only. Expanding the list restores plan order, and scheduling and dependencies are unchanged.
 
 ## Pausing a todo
 
-A todo has no "blocked" state. An unfinished todo keeps receiving automatic continuation unless one of these applies:
+A todo has no "blocked" state. If the agent replies to two consecutive automatic reminders without calling a tool, Jcode stops sending reminders for that request. The original reply does not count. A tool call resets the count, even if it fails. The todo stays open, and a new message or `/poke` resumes work. Reminders do not grant permission to take actions that require approval.
+
+These conditions pause individual todos or goals independently of that [auto-poke limit](TODO_FOLLOWUP_CONFIGURATION.md#daemon-ownership):
 
 | Field | Level | Pauses until | Use for |
 | --- | --- | --- | --- |
@@ -331,6 +363,22 @@ live completion and history replay. Both fields are required nonblank strings.
 ready.` Never render partial, failed or unmatched calls. Unsupported clients
 can show a normal tool row.
 
-Treat HTML as untrusted even on replay. Isolate it from app data and native
-bridges in a sandbox with no network access, file access or external navigation.
-Display the title as plain text.
+Treat HTML as untrusted even on replay. Display the title as plain text. Run
+the document in an isolated sandbox with no ambient file, credential or native
+access. `inline_html_v1` only promises a renderer. A client can stay fully
+offline. Neither the tool input nor the receipt selects the network policy.
+
+Live previews on supporting mobile clients can load HTTPS resources, use
+fetch and open secure WebSockets automatically, including on history replay.
+The sandbox has an opaque origin and normal CORS restrictions. Passive
+snapshots stay offline. `window.jcode?.web` reports support, not connectivity.
+Keep core content usable offline. Never embed secrets in HTML or send private
+data to external services without the user's instruction.
+
+Tapped HTTP(S) links and `window.open(url)` go to the system, not a new page
+inside the sandbox. `<input type="file">` lets the user choose a file. If
+`window.jcode` is present, directly handle a user click with **one** of
+`openURL(url)`, `copyToClipboard(text)`, `share(text)` or `sendPrompt(text)`.
+Each takes one nonblank string of at most 4,096 UTF-8 bytes and returns a
+promise indicating acceptance. `sendPrompt` creates a separate editable draft,
+never a sent turn. These actions are not agent tools.

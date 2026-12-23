@@ -2,47 +2,38 @@
 //! `jcode replay`, the full read-only jcode TUI.
 
 use anyhow::{Context, Result};
+use chrono::{DateTime, Utc};
 use jcode_serverless::gateway::{
     GatewayStatusSnapshot, OnboardingEvent, SessionUsageSnapshot, TurnLogEntry,
 };
 use serde_json::{Value, json};
+use std::time::{Duration, Instant};
 
 mod attempts;
+mod display;
+mod follow;
 mod history;
-
-/// Prefixes of credentials users commonly paste. Matching tokens are masked
-/// before the transcript touches local disk or the screen.
-const SECRET_PREFIXES: &[&str] = &[
-    "jck_live_",
-    "jck_",
-    "sess-",
-    "sk-ant-",
-    "sk-proj-",
-    "sk-or-",
-    "sk-",
-    "ghp_",
-    "gho_",
-    "github_pat_",
-    "xoxb-",
-    "xoxp-",
-    "AKIA",
-    "AIza",
-];
+mod startup;
+pub(crate) use history::{background_sessions, is_auxiliary_preview};
 
 /// Only the selected session needs a ledger. Refresh it when a live checkpoint
 /// changes turns or becomes terminal, not on each streaming delta.
 pub(super) struct ReplaySource {
     tenant: String,
     session: String,
-    live_start: Option<u64>,
+    host: Option<String>,
+    opened_at: DateTime<Utc>,
+    ledger: Option<(follow::LedgerMark, Instant)>,
     turns: Vec<TurnLogEntry>,
 }
 
 #[derive(Default)]
 pub(super) struct SessionInfo {
     usage: Option<SessionUsageSnapshot>,
+    tenant: startup::TenantFacts,
     onboarding: Vec<OnboardingEvent>,
     workdir: Option<String>,
+    attached: bool,
     working: bool,
 }
 
@@ -51,18 +42,21 @@ impl ReplaySource {
         Self {
             tenant,
             session,
-            live_start: None,
+            host: None,
+            opened_at: Utc::now(),
+            ledger: None,
             turns: vec![],
         }
     }
 
-    /// Keep only this row's facts while the polling lock is held.
+    /// Keep only the selected row’s facts while preparing the replay.
     pub(super) fn info(&self, snap: Option<&GatewayStatusSnapshot>) -> SessionInfo {
         let Some(snap) = snap else {
             return SessionInfo::default();
         };
         let selected = |t: &str, s: &str| t == self.tenant && s == self.session;
         SessionInfo {
+            tenant: startup::TenantFacts::new(snap, &self.tenant),
             usage: snap
                 .session_usage
                 .iter()
@@ -81,6 +75,7 @@ impl ReplaySource {
                 .iter()
                 .find(|w| selected(&w.tenant_id, &w.session_id))
                 .and_then(|w| w.workdir.clone()),
+            attached: super::live_session_keys(snap).any(|(t, s)| selected(t, s)),
             working: snap
                 .working_sessions
                 .iter()
@@ -89,7 +84,12 @@ impl ReplaySource {
         }
     }
 
-    pub(super) fn fetch(&mut self, gateway_url: &str, admin_token: Option<&str>) -> Result<Value> {
+    pub(super) fn fetch(
+        &mut self,
+        gateway_url: &str,
+        admin_token: Option<&str>,
+        info: &SessionInfo,
+    ) -> Result<Value> {
         let (tenant, session) = (&self.tenant, &self.session);
         let saved: Value = match super::admin_get(
             gateway_url,
@@ -100,21 +100,12 @@ impl ReplaySource {
             Ok(body) => serde_json::from_slice(&body).context("parse transcript")?,
             // A failed first turn can have diagnostics but no saved messages.
             // Never treat an authorization or transport failure as a missing file.
-            Err(e)
-                if matches!(
-                    e.to_string().trim(),
-                    "no saved transcript"
-                        | "gateway returned HTTP/1.1 404 Not Found no saved transcript"
-                ) =>
-            {
-                json!({})
-            }
+            Err(e) if e.is::<super::admin::MissingTranscript>() => json!({}),
             Err(e) => return Err(e.context("fetch transcript")),
         };
-        let start = saved["turn_started_at"]
-            .as_u64()
-            .filter(|_| saved["live_progress"].is_object());
-        if start.is_none() || self.live_start != start {
+        self.host = startup::gateway_host(gateway_url).map(str::to_owned);
+        let mark = follow::LedgerMark::new(&saved, info);
+        if mark.needs_refresh(self.ledger.as_ref()) {
             // Older gateways don't have /turns. Their status and onboarding
             // snapshots can still identify the most recent error.
             if let Ok(raw) = super::admin_get(
@@ -126,7 +117,7 @@ impl ReplaySource {
             {
                 self.turns = turns;
             }
-            self.live_start = start;
+            self.ledger = Some((mark, Instant::now()));
         }
         Ok(saved)
     }
@@ -138,6 +129,13 @@ impl ReplaySource {
         title: &str,
         info: &SessionInfo,
     ) -> Result<Value> {
+        let view = display::reported(saved);
+        let history::History {
+            mut messages,
+            completed,
+        } = history::for_replay(saved, &self.session);
+        let background = matches!(completed, history::Completed::Auxiliary)
+            || (messages.is_empty() && view.is_none() && history::background_preview(info));
         let mut out = json!({
             "id": self.session,
             "parent_id": null,
@@ -146,6 +144,8 @@ impl ReplaySource {
         });
         out["replay_facts"] = json!({
             "snapshot": true,
+            "client_view": view,
+            "background": background,
             "live_progress": saved["live_progress"],
             "turn_started_at": saved["turn_started_at"],
         });
@@ -155,16 +155,45 @@ impl ReplaySource {
             out["replay_facts"]["pending"] = json!(true);
         }
         apply_live_metadata(&mut out, info);
+        if background {
+            // A sidecar's own stream is not a reply in the recovered chat.
+            out["replay_facts"]["live_progress"] = Value::Null;
+        } else {
+            self.apply_startup(&mut out, saved, info);
+        }
         let live = out["replay_facts"]["live_progress"].is_object();
-        let history::History {
-            mut messages,
-            completed,
-        } = history::for_replay(saved);
-        let events = attempts::merge(&mut messages, &completed, &self.turns, info, live);
-        anyhow::ensure!(
-            !messages.is_empty() || !events.is_empty(),
-            "transcript has no messages or recorded errors"
+        let mut events = attempts::merge(
+            &mut messages,
+            &completed,
+            &self.turns,
+            info,
+            live,
+            self.opened_at,
         );
+        let reported_at = view
+            .as_ref()
+            .filter(|v| v.updated_at_unix_s != 0)
+            .and_then(|v| attempts::instant(v.updated_at_unix_s));
+        let fallback = reported_at.unwrap_or(self.opened_at);
+        if let Some(view) = &view {
+            display::append_actions(&mut events, view, fallback);
+        }
+        if events.is_empty()
+            && let Some(content) = display::idle_notice(&messages)
+        {
+            anyhow::ensure!(
+                !messages.is_empty()
+                    || view.is_some()
+                    || live
+                    || info.attached
+                    || background
+                    || saved["turns"].is_array()
+                    || info.onboarding.iter().any(|e| e.kind == "client_view"),
+                "transcript has no messages or recorded errors"
+            );
+            events.push(json!({"event":"display_message", "role":"system",
+                "timestamp":fallback, "content":content}));
+        }
         for (i, m) in messages.iter_mut().enumerate() {
             m["id"] = json!(format!("msg_{i:05}"));
         }
@@ -175,12 +204,12 @@ impl ReplaySource {
             .into_iter()
             .chain(events.first().and_then(attempts::stamp))
             .min()
-            .unwrap_or_else(chrono::Utc::now);
+            .unwrap_or(fallback);
         let end = last
             .into_iter()
             .chain(events.last().and_then(attempts::stamp))
-            .max()
-            .unwrap_or(start);
+            .chain(reported_at)
+            .fold(start, std::cmp::max);
         out["created_at"] = json!(start);
         out["updated_at"] = json!(end);
         out["messages"] = Value::Array(messages);
@@ -192,7 +221,7 @@ impl ReplaySource {
         {
             merge_deltas(events);
         }
-        redact(&mut out);
+        jcode_serverless::gateway::session_index::redact_replay(&mut out);
         Ok(out)
     }
 }
@@ -255,54 +284,12 @@ fn merge_deltas(events: &mut Vec<Value>) {
     *events = merged;
 }
 
-fn redact(v: &mut Value) {
-    match v {
-        Value::String(s) => {
-            if SECRET_PREFIXES.iter().any(|p| s.contains(p)) {
-                *s = redact_str(s);
-            }
-        }
-        Value::Array(a) => a.iter_mut().for_each(redact),
-        Value::Object(o) => o.values_mut().for_each(redact),
-        _ => {}
-    }
-}
-
-fn redact_str(s: &str) -> String {
-    let token_char = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == '-';
-    let mut out = String::with_capacity(s.len());
-    let mut rest = s;
-    while let Some((at, prefix)) = SECRET_PREFIXES
-        .iter()
-        .filter_map(|p| rest.find(p).map(|i| (i, *p)))
-        .min_by_key(|(i, p)| (*i, std::cmp::Reverse(p.len())))
-    {
-        // Only mask at a token boundary so words like "task-" stay intact.
-        let boundary = rest[..at]
-            .chars()
-            .next_back()
-            .is_none_or(|c| !token_char(c));
-        let tail = &rest[at + prefix.len()..];
-        let len = tail.find(|c: char| !token_char(c)).unwrap_or(tail.len());
-        out.push_str(&rest[..at]);
-        if boundary && len >= 12 {
-            out.push_str(prefix);
-            out.push_str("[redacted]");
-        } else {
-            out.push_str(&rest[at..at + prefix.len() + len]);
-        }
-        rest = &tail[len..];
-    }
-    out.push_str(rest);
-    out
-}
-
 /// Keep the admin credential in the dashboard. The child only sees redacted
-/// snapshots, atomically replaced while the selected turn is running.
+/// snapshots, atomically replaced until the operator closes the viewer.
 pub(super) fn replay(
-    session: &Value,
+    session: Value,
     session_id: &str,
-    mut refresh: impl FnMut() -> Result<Value> + Send + 'static,
+    refresh: impl FnMut() -> Result<Value> + Send + 'static,
 ) -> Result<()> {
     let dir = std::env::temp_dir().join(format!(
         "jcode-serverless-tui-{}-{}",
@@ -318,47 +305,16 @@ pub(super) fn replay(
     builder.create(&dir)?;
     let path = dir.join(format!("{session_id}.json"));
     let result = (|| -> Result<()> {
-        std::fs::write(&path, serde_json::to_vec(session)?)?;
+        std::fs::write(&path, serde_json::to_vec(&session)?)?;
         let mut cmd = jcode_env::command("jcode");
         cmd.env_remove("JCODE_ADMIN_TOKEN");
         cmd.args(["replay", "--speed", "1000000"]).arg(&path);
         let (stop, stopped) = std::sync::mpsc::channel::<()>();
-        if session["replay_facts"]["live_progress"].is_object() {
-            let update = dir.join("latest.json");
-            cmd.env("JCODE_REPLAY_UPDATE_FILE", &update);
-            let mut previous = Some((
-                session["replay_facts"]["turn_started_at"].as_u64(),
-                session["replay_facts"]["live_progress"]["seq"].as_u64(),
-            ));
-            std::thread::spawn(move || {
-                let tmp = update.with_extension("tmp");
-                while matches!(
-                    stopped.recv_timeout(std::time::Duration::from_secs(2)),
-                    Err(std::sync::mpsc::RecvTimeoutError::Timeout)
-                ) {
-                    let Ok(next) = refresh() else { continue };
-                    let live = &next["replay_facts"]["live_progress"];
-                    let key = (
-                        next["replay_facts"]["turn_started_at"].as_u64(),
-                        live["seq"].as_u64(),
-                    );
-                    if live.is_object() && previous == Some(key) {
-                        continue;
-                    }
-                    let Ok(bytes) = serde_json::to_vec(&next) else {
-                        continue;
-                    };
-                    if std::fs::write(&tmp, bytes)
-                        .and_then(|_| std::fs::rename(&tmp, &update))
-                        .is_err()
-                        || !live.is_object()
-                    {
-                        break;
-                    }
-                    previous = Some(key);
-                }
-            });
-        }
+        let update = dir.join("latest.json");
+        cmd.env("JCODE_REPLAY_UPDATE_FILE", &update);
+        std::thread::spawn(move || {
+            follow::watch(&update, session, stopped, Duration::from_secs(2), refresh);
+        });
         let status = cmd.status().context("launch `jcode replay`")?;
         drop(stop);
         anyhow::ensure!(status.success(), "`jcode replay` exited with {status}");

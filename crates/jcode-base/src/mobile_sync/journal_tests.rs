@@ -15,6 +15,7 @@ fn checkpoint(path: &Path, prepared: &Prepared) -> SessionProgress {
         uploaded: prepared.uploaded,
         fingerprint: Some(prepared.fingerprint),
         mtime_ms: session_mtime_ms(path),
+        turn_notice: None,
     }
 }
 
@@ -47,6 +48,136 @@ fn seed(mebibytes: usize) -> (Session, PathBuf, SessionProgress, Cursor) {
 }
 
 #[test]
+fn peer_and_pending_replay_only_notices_never_reload_or_rehash_the_snapshot() {
+    let _lock = storage::lock_test_env();
+    let home = tempfile::tempdir().unwrap();
+    let _home = EnvVarGuard::set("JCODE_HOME", home.path());
+    let (mut session, path, progress, base) = seed(1);
+    let loads = SNAPSHOT_LOADS.get();
+    let advance = |cursor, ack: &SessionProgress| {
+        let mut next = prepare(
+            &path,
+            "append-sync",
+            session_revision(&path),
+            ack,
+            Some(cursor),
+        )
+        .unwrap()
+        .unwrap();
+        assert!(!next.loaded_snapshot);
+        let mut progress = checkpoint(&path, &next);
+        progress.turn_notice = next.tail.project(&mut next.messages, next.uploaded, ack);
+        (next, progress)
+    };
+
+    // The writer ACKs a prompt while the periodic daemon has an older cursor.
+    session.provider_key = Some("serverless".into());
+    session.route_api_method = Some("claude-oauth@PRIVATE".into());
+    session.model = Some("test-model".into());
+    session.add_message(Role::User, vec![text("work")]);
+    session.save().unwrap();
+    let (prompt, ack) = advance(base.clone(), &progress);
+    assert_eq!(prompt.messages[0].seq, 2);
+    session.record_replay_display_message(
+        "error",
+        None,
+        "selected serverless account has exhausted its usage quota",
+    );
+    session.save().unwrap();
+    let (failure, failed) = advance(base.clone(), &ack);
+    assert_eq!(failed.uploaded, ack.uploaded);
+    assert_eq!(failed.fingerprint, ack.fingerprint);
+    assert_eq!(failure.messages.len(), 1);
+    assert_eq!(failure.messages[0].seq, 3);
+    assert!(failure.messages[0].text.contains("/model auto-account"));
+
+    // Rebuild the peer's replay-only ACK as well. A later unrelated event
+    // should neither resurrect nor drop the acknowledged provisional row.
+    session.record_replay_display_message("system", None, "PRIVATE");
+    session.save().unwrap();
+    let (unrelated, ack) = advance(base, &failed);
+    assert!(unrelated.messages.is_empty());
+    assert_eq!(ack.turn_notice, failed.turn_notice);
+
+    session.record_replay_display_message(
+        "error",
+        Some("PRIVATE".into()),
+        "turn failed (409 Conflict): hosted turn not replayable: PRIVATE usage_limit_reached",
+    );
+    session.save().unwrap();
+    let (stopped, ack) = advance(unrelated.cursor.unwrap(), &ack);
+    assert_eq!(stopped.messages.len(), 1);
+    assert_eq!(stopped.messages[0].seq, 3);
+    assert_eq!(
+        stopped.messages[0].text,
+        "This turn cannot be replayed.\nCheck the session on the computer."
+    );
+    assert_eq!(ack.fingerprint, failed.fingerprint);
+
+    session.record_replay_display_message("error", None, "PRIVATE /tmp/token <html>secret</html>");
+    session.save().unwrap();
+    let (generic, ack) = advance(stopped.cursor.unwrap(), &ack);
+    assert_eq!(generic.messages.len(), 1);
+    assert_eq!(generic.messages[0].seq, 3);
+    assert_eq!(
+        generic.messages[0].text,
+        "Turn stopped.\nCheck the session on the computer for details."
+    );
+    session.add_message(Role::Assistant, vec![text("recovered")]);
+    session.save().unwrap();
+    let (reply, ack) = advance(generic.cursor.unwrap(), &ack);
+    assert_eq!(reply.messages, wire_messages(&session, 3));
+    assert_eq!(ack.turn_notice, None);
+    assert_eq!(
+        ack.fingerprint,
+        Some(wire_fingerprint(&wire_messages(&session, 0), 4))
+    );
+    assert_eq!(SNAPSHOT_LOADS.get(), loads);
+    DIRTY_SESSIONS.lock().unwrap().clear();
+}
+
+#[test]
+fn only_phone_created_user_sessions_sync_before_the_first_visible_message() -> Result<()> {
+    let _lock = storage::lock_test_env();
+    let home = tempfile::tempdir()?;
+    let _home = EnvVarGuard::set("JCODE_HOME", home.path());
+    for (phone, debug) in [(true, false), (false, false), (true, true)] {
+        let mut session = Session::create(None, None);
+        session.created_from_phone = phone;
+        session.is_debug = debug;
+        let path = crate::session::session_path(&session.id)?;
+        let load = |id: &str, progress: &SessionProgress| {
+            prepare(&path, id, session_revision(&path), progress, None)
+        };
+        let mut progress = SessionProgress::default();
+        for hidden in [false, true] {
+            if hidden {
+                session.add_message(Role::User, vec![text("<system-reminder>hidden")]);
+            }
+            session.save_prepared()?;
+            assert!(load("wrong-session", &progress)?.is_none());
+            let result = load(&session.id, &progress)?;
+            assert_eq!(result.is_some(), phone && !debug);
+            if let Some(prepared) = result {
+                assert!(prepared.messages.is_empty());
+                progress = checkpoint(&path, &prepared);
+            }
+        }
+        session.add_message(Role::User, vec![text("first prompt")]);
+        session.save()?;
+        let result = load(&session.id, &progress)?;
+        assert_eq!(result.is_some(), !debug);
+        if let Some(prepared) = result {
+            assert_eq!(prepared.messages.len(), 1);
+            assert_eq!(prepared.messages[0].seq, 1);
+            assert_eq!(prepared.messages[0].text, "first prompt");
+        }
+    }
+    DIRTY_SESSIONS.lock().unwrap().clear();
+    Ok(())
+}
+
+#[test]
 fn journal_append_tracks_metadata_hidden_offsets_and_visible_fingerprints() {
     let _lock = storage::lock_test_env();
     let home = tempfile::tempdir().unwrap();
@@ -60,8 +191,15 @@ fn journal_append_tracks_metadata_hidden_offsets_and_visible_fingerprints() {
         session.save_label = Some("label".into());
         session.save().unwrap();
         if pass != 0 {
-            session.add_message(Role::User, vec![text("<system-reminder>hidden")]);
-            session.add_message(Role::Assistant, vec![text("visible tail")]);
+            let video = ContentBlock::Video {
+                media_type: "video/webm".into(),
+                data: "GkXfow==".into(),
+            };
+            session.add_message(
+                Role::User,
+                vec![text("<system-reminder>hidden"), video.clone()],
+            );
+            session.add_message(Role::Assistant, vec![text("visible tail"), video]);
             session.save().unwrap();
         }
         let next = cursor
@@ -78,12 +216,86 @@ fn journal_append_tracks_metadata_hidden_offsets_and_visible_fingerprints() {
         assert_eq!(next.session.save_label, canonical.save_label);
         assert_eq!(next.uploaded, canonical.messages.len());
         assert_eq!(next.messages, wire_messages(&canonical, progress.uploaded));
+        if pass != 0 {
+            assert_eq!(next.messages.len(), 1);
+            assert_eq!(next.messages[0].images[0].media_type, "video/webm");
+        }
         assert_eq!(
             next.fingerprint,
             wire_fingerprint(&wire_messages(&canonical, 0), next.uploaded)
         );
         progress = checkpoint(&path, &next);
         cursor = next.cursor.unwrap();
+    }
+    DIRTY_SESSIONS.lock().unwrap().clear();
+}
+
+#[test]
+fn peer_ack_covers_only_the_verified_part_of_the_tail() {
+    let _lock = storage::lock_test_env();
+    let home = tempfile::tempdir().unwrap();
+    let _home = EnvVarGuard::set("JCODE_HOME", home.path());
+    let (mut session, path, progress, cursor) = seed(1);
+    let unchanged = cursor
+        .clone()
+        .advance(&path, &session.id, session_revision(&path), &progress)
+        .unwrap();
+    assert!(unchanged.messages.is_empty());
+    assert!(unchanged.session.messages.is_empty());
+    assert_eq!(unchanged.session.title, session.title);
+
+    session.add_message(Role::Assistant, vec![text("uploaded elsewhere")]);
+    session.add_message(Role::User, vec![text("<system-reminder>hidden")]);
+    session.save().unwrap();
+    let peer = cursor
+        .clone()
+        .advance(&path, &session.id, session_revision(&path), &progress)
+        .unwrap();
+    let ack = checkpoint(&path, &peer);
+    session.add_message(Role::Assistant, vec![text("not uploaded")]);
+    session.save().unwrap();
+    let revision = session_revision(&path);
+    let delta = cursor
+        .clone()
+        .advance(&path, &session.id, revision, &ack)
+        .unwrap();
+    assert_eq!(delta.messages, wire_messages(&session, ack.uploaded));
+    assert_eq!(delta.messages[0].seq, 4);
+    assert_eq!(delta.session.messages.len(), 3);
+    assert_eq!(
+        delta.fingerprint,
+        wire_fingerprint(&wire_messages(&session, 0), 5)
+    );
+    for malformed in [
+        SessionProgress {
+            fingerprint: ack.fingerprint.map(|v| !v),
+            ..ack.clone()
+        },
+        SessionProgress {
+            uploaded: ack.uploaded - 1,
+            ..ack.clone()
+        },
+        SessionProgress {
+            revision: ack.revision.map(|mut r| {
+                r[3] -= 1;
+                r
+            }),
+            ..ack.clone()
+        },
+        SessionProgress {
+            revision: ack.revision.map(|mut r| {
+                r[3] = u64::MAX;
+                r
+            }),
+            ..ack.clone()
+        },
+    ] {
+        assert!(
+            cursor
+                .clone()
+                .advance(&path, &session.id, revision, &malformed)
+                .is_none()
+        );
     }
     DIRTY_SESSIONS.lock().unwrap().clear();
 }

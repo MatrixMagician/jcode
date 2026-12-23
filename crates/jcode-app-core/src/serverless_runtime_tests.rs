@@ -120,7 +120,11 @@ async fn native_mock(
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint = format!("http://{}", listener.local_addr().unwrap());
     let task = tokio::spawn(async move {
+        let mut affinities = std::collections::HashMap::new();
         for (expected, status, body) in steps {
+            let (expected, affinity) = expected
+                .split_once("|affinity|")
+                .map_or((expected, None), |(header, id)| (header, Some(id)));
             let (expected, expected_effort) = expected
                 .split_once("|effort|")
                 .map_or((expected, None), |(header, effort)| (header, Some(effort)));
@@ -158,6 +162,19 @@ async fn native_mock(
                             headers.contains(expected),
                             "unexpected request route or credential"
                         );
+                        if let Some(id) = affinity {
+                            let body: serde_json::Value =
+                                serde_json::from_slice(&request[end + 4..end + 4 + length])
+                                    .unwrap();
+                            let key = body["prompt_cache_key"].as_str().expect("cache affinity");
+                            assert!(!key.is_empty() && key.len() <= 64);
+                            assert!(key.bytes().all(|b| b.is_ascii_hexdigit()));
+                            assert!(headers.lines().any(|l| l == format!("session-id: {key}")));
+                            for (scope, prior) in &affinities {
+                                assert_eq!(scope == &id, prior == key);
+                            }
+                            affinities.insert(id, key.to_owned());
+                        }
                         if let Some(expected_model) = expected_model {
                             let body: serde_json::Value =
                                 serde_json::from_slice(&request[end + 4..end + 4 + length])
@@ -168,7 +185,9 @@ async fn native_mock(
                             let body: serde_json::Value =
                                 serde_json::from_slice(&request[end + 4..end + 4 + length])
                                     .unwrap();
-                            if expected_effort == "persistent" {
+                            if expected_effort == "persistent-clock-history" {
+                                live_routes_tests::assert_persistent_clock_history(&body);
+                            } else if expected_effort == "persistent" {
                                 assert_eq!(
                                     body["reasoning"],
                                     serde_json::json!({"experimental":{"persistent":{"deadline":"24h"}}})
@@ -277,7 +296,7 @@ async fn native_mock(
     (
         ByokTenantProvider {
             proxy_endpoint: endpoint.clone(),
-            grant: TEST_GRANT.to_string(),
+            grant: jcode_serverless::SecretString::new(TEST_GRANT).into(),
             provider_name: provider.to_string(),
             client: reqwest::Client::builder()
                 .no_proxy()
@@ -285,10 +304,12 @@ async fn native_mock(
                 .build()
                 .unwrap(),
             native_endpoint: Some(format!("{endpoint}/v1/{path}")),
+            fallbacks: Default::default(),
             routing_state: Arc::new(std::sync::Mutex::new(routing::RoutingState::default())),
             vault_sync: Default::default(),
             vault_routes: Default::default(),
             exact_route: std::sync::Mutex::new(None),
+            cache_key: Default::default(),
             served_account: Arc::default(),
             reasoning_effort: std::sync::RwLock::new(None),
             allow_account_failover: std::sync::atomic::AtomicBool::new(false),
@@ -353,6 +374,192 @@ pub(super) fn responses_sse(text: &str) -> String {
     )
 }
 
+#[tokio::test]
+async fn opus_56_oauth_continuation_preserves_each_signed_block_at_its_prefix() -> Result<()> {
+    use crate::message::{ContentBlock, Role};
+    let _sandbox = crate::auth::test_sandbox::AuthTestSandbox::new()?;
+    let response = concat!(
+        "event: content_block_start\ndata: {\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\"}}\n\n",
+        "event: content_block_delta\ndata: {\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"summary\"}}\n\n",
+        "event: content_block_delta\ndata: {\"index\":0,\"delta\":{\"type\":\"signature_delta\",\"signature\":\"sig\"}}\n\n",
+        "event: content_block_delta\ndata: {\"index\":0,\"delta\":{\"type\":\"signature_delta\",\"signature\":\"1\"}}\n\n",
+        "event: content_block_stop\ndata: {\"index\":0}\n\n",
+        "event: content_block_delta\ndata: {\"index\":1,\"delta\":{\"type\":\"text_delta\",\"text\":\"préfix\"}}\n\n",
+        "event: content_block_start\ndata: {\"index\":2,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\"}}\n\n",
+        "event: content_block_delta\ndata: {\"index\":2,\"delta\":{\"type\":\"signature_delta\",\"signature\":\"sig2\"}}\n\n",
+        "event: content_block_stop\ndata: {\"index\":2}\n\n",
+        "event: content_block_delta\ndata: {\"index\":3,\"delta\":{\"type\":\"text_delta\",\"text\":\"answer\"}}\n\n",
+        "event: message_delta\ndata: {\"delta\":{\"stop_reason\":\"end_turn\"}}\n\n",
+        "event: message_stop\ndata: {}\n\n"
+    );
+    for streaming in [true, false] {
+        let (provider, server) = byok_mock(vec![
+            ("get /v1/vault/routing ", 200, routing_response()),
+            (
+                "x-jcode-provider: anthropic\r\n",
+                200,
+                credential("sk-ant-oat-test"),
+            ),
+            (
+                "authorization: bearer sk-ant-oat-test|model|claude-opus-5-6",
+                200,
+                response.into(),
+            ),
+        ])
+        .await;
+        provider.set_model("claude-oauth@a:claude-opus-5-6")?;
+        let mut agent = Agent::new(Arc::new(provider), crate::tool::Registry::empty());
+        if streaming {
+            let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+            agent
+                .run_once_streaming_mpsc("first", vec![], None, tx)
+                .await?;
+        } else {
+            assert_eq!(agent.run_once_capture("first").await?, "préfixanswer");
+        }
+        server.await?;
+        assert_eq!(agent.last_assistant_text().as_deref(), Some("préfixanswer"));
+        let history = agent.gateway_continuation_history().await;
+        let reply = history
+            .iter()
+            .rev()
+            .find(|m| m.role == Role::Assistant)
+            .unwrap();
+        let signed = |text: &str, sig: &str| ContentBlock::AnthropicThinking {
+            thinking: text.into(),
+            signature: sig.into(),
+        };
+        let text = |s: &str| ContentBlock::Text {
+            text: s.into(),
+            cache_control: None,
+        };
+        assert_eq!(
+            reply.content.as_slice(),
+            [
+                signed("summary", "sig1"),
+                text("préfix"),
+                signed("", "sig2"),
+                text("answer")
+            ]
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn hosted_search_streams_one_input_before_exec_and_replays_the_final_items() -> Result<()> {
+    use crate::message::ContentBlock;
+    use serde_json::{Value, json};
+
+    let _sandbox = crate::auth::test_sandbox::AuthTestSandbox::new()?;
+    let search = json!({"type":"web_search_call","id":"ws_search","status":"completed",
+        "action":{"type":"search","queries":["rust", "cargo"],"intent":"Check releases",
+            "sources":[{"title":"Releases", "url":"https://example.org/releases"}]}});
+    let failed = json!({"type":"web_search_call","id":"ws_failed","status":"failed"});
+    let mut body = String::new();
+    for frame in [
+        json!({"type":"response.output_item.added","item":{"type":"web_search_call","id":"ws_search","status":"in_progress"}}),
+        json!({"type":"response.output_item.added","item":{"type":"web_search_call","id":"ws_failed","status":"searching"}}),
+        json!({"type":"response.output_item.added","item":{"type":"web_search_call","id":"ws_search","status":"searching"}}),
+        json!({"type":"response.output_item.done","item":failed}),
+        json!({"type":"response.output_item.done","item":search}),
+    ] {
+        body.push_str(&format!("data: {frame}\n\n"));
+    }
+    body.push_str(&responses_sse("Found it."));
+    let (release, gate) = tokio::sync::oneshot::channel();
+    let (provider, server) = native_mock(
+        "openai",
+        vec![
+            ("get /v1/vault/routing ", 200, openai_routing_response()),
+            (
+                "x-jcode-provider: openai\r\n",
+                200,
+                credential(PRIMARY_SECRET),
+            ),
+            (PRIMARY_SECRET, 200, body),
+        ],
+        Some(gate),
+    )
+    .await;
+    provider.set_model("openai-oauth@a:gpt-6.1-sol")?;
+    let mut agent = crate::agent::Agent::new(Arc::new(provider), crate::tool::Registry::empty());
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let turn = agent.run_once_streaming_mpsc("Look it up", vec![], None, tx);
+    let collect = async move {
+        let mut events = Vec::new();
+        let mut release = Some(release);
+        while let Some(event) = rx.recv().await {
+            let event = serde_json::to_value(event).unwrap();
+            if event["type"] == "tool_start" && event["id"] == "ws_search" {
+                // The provider cannot finish until the client sees this start.
+                release.take().unwrap().send(()).unwrap();
+            }
+            if event["type"].as_str().unwrap().starts_with("tool_") {
+                events.push(event);
+            }
+        }
+        events
+    };
+    let (result, events) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        tokio::join!(turn, collect)
+    })
+    .await?;
+    result?;
+    server.await?;
+    let timeline: Vec<_> = events
+        .iter()
+        .map(|e| (e["type"].as_str().unwrap(), e["id"].as_str().unwrap()))
+        .collect();
+    assert_eq!(
+        timeline,
+        [
+            ("tool_start", "ws_search"),
+            ("tool_start", "ws_failed"),
+            ("tool_exec", "ws_failed"),
+            ("tool_done", "ws_failed"),
+            ("tool_input", "ws_search"),
+            ("tool_exec", "ws_search"),
+            ("tool_done", "ws_search"),
+        ]
+    );
+    assert_eq!(events[0]["name"], "web_search");
+    assert_eq!(events[3]["output"], "Web search failed");
+    assert!(events[3]["error"].is_string());
+    assert!(events[6].get("error").is_none());
+    assert!(
+        events[6]["output"]
+            .as_str()
+            .unwrap()
+            .contains("https://example.org/releases")
+    );
+    let input: Value = serde_json::from_str(events[4]["delta"].as_str().unwrap())?;
+    assert_eq!(
+        input,
+        json!({"query":"rust, cargo", "queries":["rust", "cargo"], "intent":"Check releases"})
+    );
+    let session = agent.session_for_history();
+    let items: Vec<_> = session
+        .messages
+        .iter()
+        .flat_map(|m| &m.content)
+        .filter_map(|block| match block {
+            ContentBlock::ProviderNative { item, .. } => Some(item),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(items, [&failed, &search]);
+    let saved = agent
+        .get_history()
+        .into_iter()
+        .filter_map(|m| m.tool_data)
+        .find(|t| t.id == "ws_search")
+        .unwrap();
+    assert_eq!(saved.input, input);
+    assert_eq!(saved.intent.as_deref(), Some("Check releases"));
+    Ok(())
+}
+
 #[test]
 fn byok_manifest_auth_identity_is_authoritative() {
     assert!(account_oauth_mode("openai", "openai:legacy-account").unwrap());
@@ -393,6 +600,50 @@ async fn byok_openai_legacy_jwt_infers_account_and_opaque_snapshot_fails_closed(
     assert!(error.to_string().contains("routing metadata"));
     assert!(!error.to_string().contains("opaque-ambiguous-token"));
     server.await.unwrap();
+}
+
+#[tokio::test]
+async fn hosted_cache_affinity_is_stable_across_rounds_but_private_to_the_session() -> Result<()> {
+    use futures::TryStreamExt;
+    let mut steps = Vec::new();
+    for expected in [
+        "post /v1/responses |affinity|parent",
+        "post /v1/responses |affinity|parent",
+        "post /v1/responses |affinity|child",
+        "post /v1/responses |affinity|parent",
+        "post /v1/responses |affinity|other-tenant",
+    ] {
+        steps.extend([
+            ("get /v1/vault/routing ", 200, openai_routing_response()),
+            (
+                "x-jcode-provider: openai\r\n",
+                200,
+                credential(PRIMARY_SECRET),
+            ),
+            (expected, 200, responses_sse("ok")),
+        ]);
+    }
+    let (provider, server) = openai_mock(steps).await;
+    provider.set_model("openai-oauth@a:gpt-6.3-astra")?;
+    let scope = |tenant, session| TenantId::remote(tenant).unwrap().session_key(session);
+    provider.set_session_id(&scope("tenant-a", "chat"));
+    let child = provider.fork();
+    async fn run(p: &dyn Provider) -> Result<()> {
+        p.complete(&[], &[], "", None)
+            .await?
+            .try_collect::<Vec<_>>()
+            .await?;
+        Ok(())
+    }
+    run(&provider).await?;
+    run(child.as_ref()).await?;
+    child.set_session_id(&scope("tenant-a", "other"));
+    run(child.as_ref()).await?;
+    run(&provider).await?;
+    provider.set_session_id(&scope("tenant-b", "chat"));
+    run(&provider).await?;
+    server.await?;
+    Ok(())
 }
 
 #[tokio::test]
@@ -466,6 +717,118 @@ async fn byok_astra_api_persistent_retries_at_max_on_clock_rejection() {
 }
 
 #[tokio::test]
+async fn byok_turn_remembers_only_a_working_persistent_repair_on_the_same_route() -> Result<()> {
+    use futures::TryStreamExt;
+    let routing = ("get /v1/vault/routing ", 200, openai_routing_response());
+    let login = (
+        "x-jcode-provider: openai\r\n",
+        200,
+        credential(PRIMARY_SECRET),
+    );
+    let original = "sk-primary-regression-secret|model|gpt-6.3-astra|effort|disabled";
+    let repaired = "sk-primary-regression-secret|model|gpt-6.3-astra|effort|max";
+    let rejection = r#"{"detail":"Use a configuration_update to switch to persistent reasoning after the first request."}"#;
+    let (provider, server) = openai_mock(vec![
+        routing.clone(),
+        login.clone(),
+        (original, 400, rejection.into()),
+        (repaired, 200, responses_sse("one")),
+        // Tool rounds still resolve credentials, but need no doomed POST.
+        routing.clone(),
+        login.clone(),
+        (repaired, 200, responses_sse("two")),
+        // A new worker fork does not inherit its parent's permission.
+        routing.clone(),
+        login,
+        (original, 200, responses_sse("fork")),
+        // Even the same slot and revision can contain a renewed secret.
+        routing,
+        (
+            "x-jcode-provider: openai\r\n",
+            200,
+            credential(ALTERNATE_SECRET),
+        ),
+        (
+            "sk-alternate-regression-secret|model|gpt-6.3-astra|effort|disabled",
+            200,
+            responses_sse("fresh"),
+        ),
+    ])
+    .await;
+    provider.set_model("openai-oauth@a:gpt-6.3-astra")?;
+    provider.set_reasoning_effort("persistent")?;
+    let fork = provider.fork();
+    for (route, text) in [
+        (&provider as &dyn Provider, "one"),
+        (&provider, "two"),
+        (fork.as_ref(), "fork"),
+        (&provider, "fresh"),
+    ] {
+        let events = route
+            .complete(&[Message::user("question")], &[], "", None)
+            .await?
+            .try_collect::<Vec<_>>()
+            .await?;
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, StreamEvent::TextDelta(t) if t == text))
+        );
+        assert_eq!(route.reasoning_effort().as_deref(), Some("persistent"));
+    }
+    server.await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn byok_turn_remembers_an_accepted_plan_fallback_but_not_after_pinning() -> Result<()> {
+    use futures::TryStreamExt;
+    let routing = ("get /v1/vault/routing ", 200, openai_routing_response());
+    let login = (
+        "x-jcode-provider: openai\r\n",
+        200,
+        credential(PRIMARY_SECRET),
+    );
+    let original = "sk-primary-regression-secret|model|gpt-6.1-sol";
+    let repaired = "sk-primary-regression-secret|model|gpt-6-luna";
+    let denial = r#"{"error":{"code":"model_not_in_account"}}"#;
+    let (provider, server) = openai_mock(vec![
+        routing.clone(),
+        login.clone(),
+        (original, 400, denial.into()),
+        (repaired, 200, responses_sse("one")),
+        routing.clone(),
+        login.clone(),
+        (repaired, 200, responses_sse("two")),
+        routing,
+        login,
+        (original, 400, denial.into()),
+    ])
+    .await;
+    provider.set_model("openai-oauth@a:gpt-6.1-sol")?;
+    provider.set_automatic_model_fallback(Some(true));
+    for _ in 0..2 {
+        provider
+            .complete(&[], &[], "", None)
+            .await?
+            .try_collect::<Vec<_>>()
+            .await?;
+    }
+    provider.set_automatic_model_fallback(Some(false));
+    let err = provider
+        .complete(&[], &[], "", None)
+        .await
+        .err()
+        .expect("pinned model was substituted");
+    assert!(
+        err.is::<jcode_provider_core::models::ChatGptModelUnavailable>(),
+        "{err:#}"
+    );
+    server.await?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn byok_automatic_source_rotates_but_manual_pin_does_not() {
     use futures::StreamExt;
     for automatic in [false, true] {
@@ -513,59 +876,6 @@ async fn byok_automatic_source_rotates_but_manual_pin_does_not() {
         }
         server.await.unwrap();
     }
-}
-
-#[tokio::test]
-async fn byok_openai_exact_legacy_oauth_refreshes_same_slot_once_on_initial_401() {
-    use futures::StreamExt;
-    let (provider, server) = openai_mock(vec![
-        ("get /v1/vault/routing ", 200, openai_routing_response()),
-        ("x-jcode-provider: openai#2\r\n", 200, credential(PRIMARY_SECRET)),
-        ("authorization: bearer sk-primary-regression-secret|model|gpt-future-native-2077", 401, "token expired".into()),
-        ("post /v1/vault/credential/refresh |rejected|sk-primary-regression-secret|slot|openai#2", 200,
-            serde_json::json!({"secret":ALTERNATE_SECRET,"routing_revision":1,"account_id":"renewed-account"}).to_string()),
-        ("authorization: bearer sk-alternate-regression-secret|model|gpt-future-native-2077", 200, responses_sse("renewed native response")),
-    ]).await;
-    provider
-        .set_model("openai-oauth@b:gpt-future-native-2077")
-        .unwrap();
-    let events: Vec<_> = provider
-        .complete(&[], &[], "", None)
-        .await
-        .unwrap()
-        .collect()
-        .await;
-    assert!(events.iter().all(Result::is_ok), "{events:?}");
-    assert!(events.iter().any(|event| matches!(event, Ok(StreamEvent::TextDelta(text)) if text == "renewed native response")));
-    server.await.unwrap();
-}
-
-#[tokio::test]
-async fn byok_anthropic_expired_403_renews_the_pinned_slot_once() {
-    use futures::StreamExt;
-    let (provider, server) = byok_mock(vec![
-        ("get /v1/vault/routing ", 200, routing_response()),
-        ("x-jcode-provider: anthropic#2\r\n", 200, credential(PRIMARY_SECRET)),
-        (PRIMARY_SECRET, 403, r#"{"error":{"type":"authentication_error","message":"OAuth token has expired"}}"#.into()),
-        ("post /v1/vault/credential/refresh |rejected|sk-primary-regression-secret|slot|anthropic#2", 200, credential(ALTERNATE_SECRET)),
-        (ALTERNATE_SECRET, 200, r#"{"content":[{"text":"renewed"}]}"#.into()),
-    ]).await;
-    provider
-        .set_model("claude-oauth@b:claude-sonnet-4-6")
-        .unwrap();
-    let events = provider
-        .complete(&[], &[], "", None)
-        .await
-        .unwrap()
-        .collect::<Vec<_>>()
-        .await;
-    server.await.unwrap();
-    assert!(
-        events
-            .iter()
-            .any(|e| matches!(e, Ok(StreamEvent::TextDelta(t)) if t == "renewed"))
-    );
-    assert_eq!(provider.serving_account_key().as_deref(), Some("claude:b"));
 }
 
 #[tokio::test]
@@ -629,66 +939,6 @@ async fn byok_primary_without_rotation_obeys_its_previous_cooldown() {
         .unwrap();
     server.await.unwrap();
     assert!(second.to_string().contains("cooling down"));
-}
-
-#[tokio::test]
-async fn byok_openai_explicit_api_identity_does_not_refresh_401() {
-    let mut routing: serde_json::Value = serde_json::from_str(&openai_routing_response()).unwrap();
-    routing["routing"]["failover_enabled"] = false.into();
-    routing["routing"]["routes"][0]["account_key"] = "openai-api".into();
-    let (provider, server) = openai_mock(vec![
-        ("get /v1/vault/routing ", 200, routing.to_string()),
-        (
-            "x-jcode-provider: openai\r\n",
-            200,
-            credential(PRIMARY_SECRET),
-        ),
-        (
-            PRIMARY_SECRET,
-            401,
-            format!("invalid API key {PRIMARY_SECRET} {TEST_GRANT}"),
-        ),
-    ])
-    .await;
-    let error = provider.complete(&[], &[], "", None).await.err().unwrap();
-    assert!(error.to_string().contains("401"));
-    assert!(!error.to_string().contains("renewal"));
-    assert!(!error.to_string().contains(PRIMARY_SECRET));
-    assert!(!error.to_string().contains(TEST_GRANT));
-    server.await.unwrap();
-}
-
-#[tokio::test]
-async fn byok_openai_second_401_does_not_refresh_again_or_leak_either_snapshot() {
-    let (provider, server) = openai_mock(vec![
-        ("get /v1/vault/routing ", 200, openai_routing_response()),
-        (
-            "x-jcode-provider: openai\r\n",
-            200,
-            credential(PRIMARY_SECRET),
-        ),
-        (PRIMARY_SECRET, 401, "token expired".into()),
-        (
-            "post /v1/vault/credential/refresh |rejected|sk-primary-regression-secret|slot|openai",
-            200,
-            credential(ALTERNATE_SECRET),
-        ),
-        (
-            ALTERNATE_SECRET,
-            401,
-            format!("invalid {PRIMARY_SECRET} {ALTERNATE_SECRET} {TEST_GRANT}"),
-        ),
-    ])
-    .await;
-    provider
-        .set_model("openai-oauth@a:gpt-future-native-2077")
-        .unwrap();
-    let error = provider.complete(&[], &[], "", None).await.err().unwrap();
-    assert!(error.to_string().contains("401"));
-    for secret in [PRIMARY_SECRET, ALTERNATE_SECRET, TEST_GRANT] {
-        assert!(!error.to_string().contains(secret));
-    }
-    server.await.unwrap();
 }
 
 #[path = "serverless_native_retry_tests.rs"]
@@ -1057,6 +1307,9 @@ async fn byok_legacy_manual_disabled_and_unknown_versions_never_guess_alternates
 
 #[path = "serverless_runtime/live_routes_tests.rs"]
 mod live_routes_tests;
+
+#[path = "serverless_runtime/renewal_tests.rs"]
+mod renewal_tests;
 
 #[path = "serverless_vault_revision_tests.rs"]
 mod vault_revision;

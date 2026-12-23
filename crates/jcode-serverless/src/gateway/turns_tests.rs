@@ -3,18 +3,42 @@
 use super::*;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+#[path = "turns/worker_rejection_tests.rs"]
+mod worker_rejection_tests;
+
 fn context(root: &std::path::Path) -> TenantContext {
-    TenantContext::remote(
+    let mut ctx = TenantContext::remote(
         TenantId::remote("test-tenant").unwrap(),
         root,
         "http://127.0.0.1:1",
         SecretString::new("test-grant"),
     )
-    .unwrap()
+    .unwrap();
+    ctx.grant_provider = Some("anthropic".into());
+    ctx
 }
 
 fn recovery_metrics(root: &std::path::Path) -> StdMutex<GatewayMetrics> {
     StdMutex::new(GatewayMetrics::new("http://unused".into(), root.to_owned()))
+}
+
+#[tokio::test]
+async fn boot_never_dispatches_a_legacy_credential_paste() {
+    let root = tempfile::tempdir().unwrap();
+    let ctx = context(root.path());
+    let mut cp = checkpoint();
+    cp.prompt = "hf_0123456789abcdefghijklmnop".into();
+    store_checkpoint(&ctx, &cp).unwrap();
+    let metrics = recovery_metrics(root.path());
+    let calls = Arc::new(AtomicUsize::new(0));
+    let executor = successful_executor(calls.clone());
+    let error = resume_checkpoint(ctx, cp, &executor, None, &metrics)
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("/login key"));
+    assert!(!error.to_string().contains("hf_"));
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    assert!(scan_inflight_checkpoints(root.path()).is_empty());
 }
 
 #[tokio::test]
@@ -41,6 +65,44 @@ async fn boot_honors_stop_for_the_original_turn_before_admission() {
     assert!(scan_inflight_checkpoints(root.path()).is_empty());
 }
 
+#[tokio::test]
+async fn recovery_stop_during_cleanup_cannot_erase_a_lost_receipt() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let ctx = context(root.path());
+    let mut cp = checkpoint();
+    cp.session_id = "session_recovery".into();
+    let id = uuid::Uuid::new_v4().to_string();
+    cp.pending_turn_id = Some(id.clone());
+    store_checkpoint(&ctx, &cp)?;
+    let metrics = recovery_metrics(root.path());
+    let registry = metrics.lock().unwrap().cancellations.clone();
+    let executor: TurnExecutor = Arc::new(move |ctx, session, _| {
+        let (registry, id) = (registry.clone(), id.clone());
+        Box::pin(async move {
+            LiveTurnProgress::failure_reporter().unwrap()(&anyhow::anyhow!(
+                "hosted turn outcome unknown: lost reply"
+            ));
+            registry.cancel(ctx.tenant_id().as_key(), &session, &id)?;
+            std::future::pending().await
+        })
+    });
+    let error = tokio::time::timeout(
+        Duration::from_secs(3),
+        resume_checkpoint(ctx.clone(), cp, &executor, None, &metrics),
+    )
+    .await?
+    .unwrap_err();
+    assert_eq!(Outcome::failure(&error), Outcome::UnknownOutcome);
+    assert!(scan_inflight_checkpoints(root.path()).is_empty());
+    let saved: serde_json::Value = serde_json::from_slice(
+        &ctx.store()
+            .read_scoped("sessions/session_recovery.checkpoint.json")?,
+    )?;
+    assert_eq!(saved["continuity"]["outcome"], "unknown_outcome");
+    assert_eq!(metrics.lock().unwrap().active_turns, 0);
+    Ok(())
+}
+
 fn checkpoint() -> TurnCheckpoint {
     TurnCheckpoint {
         context: None,
@@ -51,7 +113,10 @@ fn checkpoint() -> TurnCheckpoint {
         in_flight: true,
         pending_turn_id: Some("original-turn".into()),
         pending_dispatch: Some(uuid::Uuid::new_v4().to_string()),
+        grant_provider: Some("anthropic".into()),
+        continuity: None,
         updated_at_unix_s: 1,
+        recent_attempt_ids: vec![],
     }
 }
 
@@ -81,6 +146,79 @@ fn transcript_loading_only_defaults_when_the_file_is_missing() {
     std::fs::remove_file(ctx.store().resolve("sessions/session.json").unwrap()).unwrap();
     std::fs::create_dir(ctx.store().resolve("sessions/session.json").unwrap()).unwrap();
     assert!(load_transcript(&ctx, "session").is_err());
+}
+
+#[test]
+fn positional_session_upload_cannot_supply_a_response_receipt() {
+    let root = tempfile::tempdir().unwrap();
+    let ctx = context(root.path());
+    let data = br#"[[{"prompt":"old","response":"reply"}],"t",null,"native",null,null,{"input_tokens":999},null,{"nanos":"999","partial":false}]"#;
+    ctx.store()
+        .write_scoped("sessions/session.json", data)
+        .unwrap();
+    let transcript = load_transcript(&ctx, "session").unwrap();
+    assert_eq!(transcript.last_response_usage, None);
+    assert_eq!(transcript.last_session_api_cost, None);
+    assert!(
+        serde_json::from_str::<StoredTranscript>(
+            r#"{"turns":[],"last_response_usage":[1,2,3,4,true]}"#
+        )
+        .is_err()
+    );
+}
+
+#[tokio::test]
+async fn boot_recovery_includes_failed_api_attempts_but_preserves_exact_reply_receipts() {
+    use jcode_provider_core::SessionApiCost;
+    let root = tempfile::tempdir().unwrap();
+    let ctx = context(root.path());
+    ctx.store()
+        .write_scoped(
+            "sessions/session.json",
+            br#"{"turns":[{"prompt":"old","response":"legacy"}]}"#,
+        )
+        .unwrap();
+    let metrics = recovery_metrics(root.path());
+    for (id, nanos, failed, expected_id, expected) in [
+        ("first", 10, false, "first", 10),
+        ("error", 20, true, "first", 10),
+        ("oauth", 0, false, "oauth", 30),
+    ] {
+        let mut cp = checkpoint();
+        cp.pending_turn_id = Some(id.into());
+        store_checkpoint(&ctx, &cp).unwrap();
+        let executor: TurnExecutor = Arc::new(move |_, _, _| {
+            Box::pin(async move {
+                live_api_cost_reporter().unwrap()(SessionApiCost {
+                    nanos,
+                    partial: false,
+                });
+                anyhow::ensure!(!failed, "failed after inference");
+                Ok(TurnResult {
+                    usage: None,
+                    served_account: None,
+                    context: None,
+                    response: "ok".into(),
+                })
+            })
+        });
+        let result = resume_checkpoint(ctx.clone(), cp.clone(), &executor, None, &metrics).await;
+        assert_eq!(result.is_err(), failed);
+        let saved = load_transcript(&ctx, "session").unwrap();
+        assert_eq!(saved.last_turn_id.as_deref(), Some(expected_id));
+        assert_eq!(
+            saved.last_session_api_cost,
+            Some(SessionApiCost {
+                nanos: expected,
+                partial: true
+            })
+        );
+        assert!(
+            resume_checkpoint(ctx.clone(), cp, &executor, None, &metrics)
+                .await
+                .is_err()
+        );
+    }
 }
 
 #[tokio::test]
@@ -156,22 +294,54 @@ async fn recovery_refuses_to_overwrite_a_corrupt_transcript_or_execute_again() {
     );
 }
 
+#[test]
+fn rolling_preflight_error_tracks_only_a_known_session_without_admission() {
+    let root = tempfile::tempdir().unwrap();
+    let ctx = context(root.path());
+    let metrics = recovery_metrics(root.path());
+    let errors = TurnErrorSink::new(&ctx, "session", &metrics);
+    errors.record("429 Too Many Requests", "rejected");
+    assert!(
+        !ctx.store()
+            .resolve("handoffs/session.lock")
+            .unwrap()
+            .exists()
+    );
+    assert!(!root.path().join("gateway-session-usage").exists());
+    let mut owner = super::super::session_usage::UsageRecords::load(root.path());
+    owner.submitted("test-tenant", "session", "original", None, None, None);
+    errors.record("429 Too Many Requests", "rejected");
+    let rows = metrics.lock().unwrap().session_usage.snapshot(true);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(
+        rows[0].last_error.as_ref().unwrap().message,
+        "429: rejected"
+    );
+    assert_eq!(rows[0].prompt_count, Some(1));
+    assert_eq!(rows[0].last_prompt.as_deref(), Some("original"));
+    assert!(
+        metrics.lock().unwrap().session_usage.snapshot(false)[0]
+            .last_error
+            .is_none()
+    );
+}
+
 #[tokio::test]
 async fn recovery_clears_checkpoint_only_after_appending_the_result() {
     let root = tempfile::tempdir().unwrap();
     let ctx = context(root.path());
+    let metrics = recovery_metrics(root.path());
     let cp = checkpoint();
     store_checkpoint(&ctx, &cp).unwrap();
+    let mut owner = super::super::session_usage::UsageRecords::load(root.path());
+    owner.submitted("test-tenant", "session", &cp.prompt, None, None, None);
     let executor = successful_executor(Arc::new(AtomicUsize::new(0)));
-    resume_checkpoint(
-        ctx.clone(),
-        cp,
-        &executor,
-        None,
-        &recovery_metrics(root.path()),
-    )
-    .await
-    .unwrap();
+    resume_checkpoint(ctx.clone(), cp, &executor, None, &metrics)
+        .await
+        .unwrap();
+    let rows = metrics.lock().unwrap().session_usage.snapshot(true);
+    assert_eq!(rows[0].prompt_count, Some(1));
+    assert_eq!(rows[0].provider.as_deref(), Some("anthropic"));
     assert!(scan_inflight_checkpoints(root.path()).is_empty());
     let saved = load_transcript(&ctx, "session").unwrap();
     assert_eq!(saved.turns.len(), 1);
@@ -243,9 +413,107 @@ fn old_prompt_only_requests_and_checkpoints_still_decode() {
     object.insert("in_flight".into(), legacy);
     object.remove("pending_dispatch");
     object.remove("pending_turn_id");
+    object.remove("grant_provider");
     let checkpoint: TurnCheckpoint = serde_json::from_value(value).unwrap();
     assert!(checkpoint.context.is_none());
     assert!(!checkpoint.can_dispatch());
+}
+
+#[tokio::test]
+async fn boot_renewal_requires_the_current_queued_provider_proof() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let metrics = recovery_metrics(root.path());
+    let signer = TenantGrantSigner::new(SecretString::new("test-signer"));
+    let before = now_unix_s();
+    let ctx = TenantContext::hosted(
+        TenantId::remote("test-tenant")?,
+        root.path(),
+        "unused",
+        &signer,
+        "anthropic",
+        FIXED_PROXY_GRANT_TTL_SECS,
+    )?;
+    let crate::CredentialTransport::AuthProxy { grant, .. } = ctx.transport() else {
+        unreachable!()
+    };
+    let original = grant.current()?;
+    let (_, _, expiry) = signer.verify_with_expiry(original.expose())?;
+    assert!((before + 86_400..=now_unix_s() + 86_400).contains(&expiry));
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let executor = TenantContext::with_turn_grants(
+        Arc::new(move |ctx, _, _| {
+            let crate::CredentialTransport::AuthProxy { grant, .. } = ctx.transport() else {
+                unreachable!()
+            };
+            tx.send((grant.clone(), grant.current().unwrap())).unwrap();
+            Box::pin(async {
+                Ok(TurnResult {
+                    usage: None,
+                    served_account: None,
+                    context: None,
+                    response: "answer".into(),
+                })
+            })
+        }),
+        signer.clone(),
+    );
+    let cp = checkpoint();
+    let path = "sessions/session.checkpoint.json";
+    let reject_admission: TurnAdmission = Arc::new(|_, _| panic!("unproven boot admission"));
+    for proof in [None, Some("anthropic#2"), Some("openai")] {
+        let mut held = cp.clone();
+        held.grant_provider = proof.map(str::to_owned);
+        store_checkpoint(&ctx, &held)?;
+        let bytes = ctx.store().read_scoped(path)?;
+        assert!(scan_inflight_checkpoints(root.path()).is_empty());
+        // Also try the old, valid inventory snapshot. The on-disk proof
+        // changed without changing the queue ID, so the lease must reject it.
+        for inventory in [held, cp.clone()] {
+            assert!(
+                resume_checkpoint(
+                    ctx.clone(),
+                    inventory,
+                    &executor,
+                    Some(&reject_admission),
+                    &metrics
+                )
+                .await
+                .is_err()
+            );
+            assert_eq!(ctx.store().read_scoped(path)?, bytes);
+        }
+    }
+    assert_eq!(metrics.lock().unwrap().total_turns, 0);
+    assert!(
+        ctx.store()
+            .read_optional("sessions/session.json")?
+            .is_none()
+    );
+    store_checkpoint(&ctx, &cp)?;
+    let mut stale = cp.clone();
+    stale.grant_provider = None;
+    assert!(
+        resume_checkpoint(ctx.clone(), stale, &executor, None, &metrics)
+            .await
+            .is_err()
+    );
+    assert!(rx.try_recv().is_err());
+    resume_checkpoint(ctx.clone(), cp.clone(), &executor, None, &metrics).await?;
+    let (ended, issued) = rx.try_recv()?;
+    assert!(ended.current().is_err());
+    let (tenant, scope, expiry) = signer.verify_with_expiry(issued.expose())?;
+    assert_eq!(
+        (tenant.as_str(), scope.as_str()),
+        ("test-tenant", "anthropic")
+    );
+    assert!((before + 300..=now_unix_s() + 300).contains(&expiry));
+    assert!(
+        resume_checkpoint(ctx.clone(), cp, &executor, None, &metrics)
+            .await
+            .is_err()
+    );
+    assert!(rx.try_recv().is_err());
+    Ok(())
 }
 
 #[tokio::test]
@@ -283,7 +551,7 @@ async fn boot_dispatch_requires_the_current_unclaimed_queue_entry_and_lease() {
     assert_eq!(calls.load(Ordering::SeqCst), 0);
     assert_eq!(scan_inflight_checkpoints(root.path()).len(), 1);
     // Simulate a crash immediately after permission to execute was consumed.
-    seal_dispatch(&ctx, &cp, true).unwrap();
+    seal_dispatch(&ctx, &cp, Outcome::Executing).unwrap();
     assert!(scan_inflight_checkpoints(root.path()).is_empty());
     assert!(
         resume_checkpoint(ctx, cp, &executor, None, &recovery_metrics(root.path()))
@@ -305,7 +573,7 @@ async fn live_turn_with(
     executor: Option<TurnExecutor>,
     stream_events: bool,
 ) -> (String, Arc<StdMutex<GatewayMetrics>>) {
-    admitted_turn(ctx, executor, stream_events, None).await
+    admitted_turn(ctx, executor, stream_events, None, br#"{"prompt":"hello"}"#).await
 }
 
 async fn admitted_turn(
@@ -313,6 +581,7 @@ async fn admitted_turn(
     executor: Option<TurnExecutor>,
     stream_events: bool,
     admission: Option<TurnAdmission>,
+    body: &'static [u8],
 ) -> (String, Arc<StdMutex<GatewayMetrics>>) {
     let metrics = Arc::new(StdMutex::new(GatewayMetrics::new(
         "http://unused".into(),
@@ -329,16 +598,18 @@ async fn admitted_turn(
             &mut server,
             &ctx,
             "session",
-            br#"{"prompt":"hello"}"#,
+            body,
             Some("live-turn"),
             None,
             None,
             admission,
             executor,
-            false,
+            None,
             stream_events,
             true,
+            false,
             Default::default(),
+            None,
             task_metrics,
         )
         .await
@@ -375,6 +646,7 @@ async fn streaming_upgrade_wait_is_unmetered_and_runs_once() {
         Some(successful_executor(calls.clone())),
         true,
         Some(admission),
+        br#"{"prompt":"hello"}"#,
     ));
     tokio::time::timeout(std::time::Duration::from_secs(5), waiting.notified())
         .await
@@ -462,6 +734,43 @@ async fn anthropic_byok_rate_limit_returns_429_preserves_error_and_settles_metri
     assert!(!metrics.recent_turns[0].ok);
     assert_eq!(metrics.recent_turns[0].status, "429 Too Many Requests");
     assert!(scan_inflight_checkpoints(root.path()).is_empty());
+}
+
+#[tokio::test]
+async fn only_an_unambiguous_missing_worker_slot_is_a_setup_conflict() {
+    const OLD: &str = "No tokens/providers left: no usable provider right now. Anthropic/OpenAI usage may be exhausted and GitHub Copilot is not authenticated or currently unavailable. Details: Anthropic: not configured Use `/usage` to check limits and `/login <provider>` to re-authenticate.";
+    let root = tempfile::tempdir().unwrap();
+    for message in [OLD, jcode_provider_core::failover::MISSING_PROVIDER] {
+        let wrapped = anyhow::anyhow!("{message}").context("hosted turn not replayable");
+        assert!(!missing_worker_login(&wrapped));
+        for stream in [false, true] {
+            let executor: TurnExecutor =
+                Arc::new(move |_, _, _| Box::pin(async move { anyhow::bail!("{message}") }));
+            let (wire, metrics) = admitted_turn(
+                context(root.path()),
+                Some(executor),
+                stream,
+                None,
+                br#"{"prompt":"hello","provider":"worker"}"#,
+            )
+            .await;
+            assert!(wire.contains("409 Conflict"), "{wire}");
+            assert!(wire.contains("/login") && wire.contains("/model"), "{wire}");
+            assert!(!wire.contains("exhausted"));
+            let metrics = metrics.lock().unwrap();
+            assert_eq!(metrics.recent_turns[0].status, "409 Conflict");
+            assert_eq!(metrics.total_turns, 1);
+            assert_eq!(metrics.active_turns, 0);
+            assert!(scan_inflight_checkpoints(root.path()).is_empty());
+        }
+    }
+    let mixed = OLD.replace("Details: ", "Details: OpenAI: usage limit reached | ");
+    let error = anyhow::anyhow!(mixed);
+    assert!(!missing_worker_login(&error));
+    assert_eq!(upstream_failure_status(&error), "429 Too Many Requests");
+    let native: TurnExecutor = Arc::new(|_, _, _| Box::pin(async { anyhow::bail!(OLD) }));
+    let (wire, _) = live_turn(context(root.path()), Some(native)).await;
+    assert!(wire.starts_with("HTTP/1.1 502"));
 }
 
 #[tokio::test]
@@ -591,6 +900,7 @@ async fn plain_receipt_persists_only_safe_native_models_and_clears_stale_metadat
                     context: None,
                     served_account: Some("claude:work".into()),
                     usage: Some(TurnUsage {
+                        response_usage: None,
                         model: model.into(),
                         tokens: None,
                         input_tokens: None,
@@ -658,6 +968,7 @@ async fn late_vault_conflicts_preserve_completed_tools_and_do_not_masquerade_as_
     for streaming in [false, true] {
         for fault in [
             VaultRouteError::Missing,
+            VaultRouteError::RenewalUnavailable,
             VaultRouteError::Exhausted,
             VaultRouteError::CoolingDown,
             VaultRouteError::PoolUnavailable,
@@ -915,10 +1226,22 @@ async fn lease_rejects_foreign_receipts_without_consuming_even_expired_state() {
     let secret = serde_json::json!({"owner":"a"});
     let body = serde_json::to_vec(&request).unwrap();
     let token = lease_a
-        .publish("turn", &request, &body, secret.clone(), None)
+        .publish(
+            "turn",
+            &request,
+            &body,
+            a.grant_provider.as_deref(),
+            secret.clone(),
+            None,
+        )
         .await
         .unwrap();
-    let resume = Some((token.as_str(), body.as_slice()));
+    let resume = Some(handoff::Resume {
+        token: &token,
+        body: &body,
+        scope: None,
+        grant_provider: a.grant_provider.as_deref(),
+    });
     let path = "handoffs/shared.json";
     let bytes = a.store().read_scoped(path).unwrap();
     b.store().replace_scoped(path, &bytes).unwrap();
@@ -978,9 +1301,17 @@ async fn result_lookup_only_returns_the_exact_committed_turn() {
             .await
             .unwrap();
         let (mut server, _) = listener.accept().await.unwrap();
-        handle_result(&mut server, &ctx, "GET", session, id, false, &metrics)
-            .await
-            .unwrap();
+        handle_result(
+            &mut server,
+            &ctx,
+            "GET",
+            session,
+            id,
+            Default::default(),
+            &metrics,
+        )
+        .await
+        .unwrap();
         drop(server);
         let mut wire = String::new();
         client.read_to_string(&mut wire).await.unwrap();

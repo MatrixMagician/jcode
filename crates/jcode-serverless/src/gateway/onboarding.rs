@@ -98,6 +98,12 @@ impl SessionFiles {
             self.transcripts.push(id.to_owned());
         }
     }
+
+    fn sorted_by_id(mut self) -> Self {
+        self.checkpoints.sort_unstable();
+        self.transcripts.sort_unstable();
+        self
+    }
 }
 
 fn session_files(tenant_dir: &Path) -> SessionFiles {
@@ -110,7 +116,7 @@ fn session_files(tenant_dir: &Path) -> SessionFiles {
         let Some(name) = name.to_str() else { continue };
         out.observe(name);
     }
-    out
+    out.sorted_by_id()
 }
 
 /// Hide credential-looking tokens users paste while confused during setup.
@@ -130,7 +136,11 @@ pub(super) fn redact(text: &str) -> String {
             out.push_str(word);
         }
     }
-    out
+    // Also cover other provider keys, quoted text and shell assignments.
+    match jcode_provider_metadata::redact_key_tokens(&out) {
+        std::borrow::Cow::Borrowed(_) => out,
+        std::borrow::Cow::Owned(masked) => masked,
+    }
 }
 
 fn preview(text: &str, max: usize) -> String {
@@ -150,7 +160,16 @@ fn read_ledger(tenant_dir: &Path) -> Option<Ledger> {
     if !meta.is_file() || meta.len() > MAX_LEDGER_BYTES {
         return None;
     }
-    serde_json::from_slice(&std::fs::read(path).ok()?).ok()
+    // Old ledgers predate some of the key prefixes. Redact the operator view
+    // on read too, without modifying historical tenant data on disk.
+    let mut ledger: Ledger = serde_json::from_slice(&std::fs::read(path).ok()?).ok()?;
+    for event in &mut ledger.events {
+        event.detail = redact(&event.detail);
+    }
+    if let Some(feedback) = &mut ledger.feedback {
+        feedback.comment = redact(&feedback.comment);
+    }
+    Some(ledger)
 }
 
 fn missing(error: &anyhow::Error) -> bool {
@@ -193,7 +212,7 @@ fn scoped_sessions(store: &TenantStore) -> Result<SessionFiles> {
             };
             out.observe(name);
         }
-        return Ok(out);
+        return Ok(out.sorted_by_id());
     }
     Ok(session_files(store.root()))
 }
@@ -415,7 +434,10 @@ fn reconstruct(tenant_dir: &Path, checkpoints: &[String]) -> Vec<OnboardingEvent
             Some((id.clone(), row))
         })
         .collect();
-    rows.sort_by_key(|(_, c)| std::cmp::Reverse(c.updated_at_unix_s));
+    // Break timestamp ties before applying the limit, then emit oldest first.
+    rows.sort_unstable_by(|(id_a, a), (id_b, b)| {
+        (b.updated_at_unix_s, id_b).cmp(&(a.updated_at_unix_s, id_a))
+    });
     rows.truncate(MAX_RECONSTRUCTED);
     let mut events = Vec::new();
     for (id, c) in rows.into_iter().rev() {
@@ -565,6 +587,49 @@ mod tests {
     }
 
     #[test]
+    fn session_files_are_ordered_by_id_for_local_and_hosted_stores() {
+        let root = tempfile::tempdir().unwrap();
+        for tenant in [TenantId::Local, TenantId::remote("a").unwrap()] {
+            let store = TenantStore::for_tenant(root.path(), tenant).unwrap();
+            for id in ["z", "c", "a", "b"] {
+                store
+                    .write_scoped(format!("sessions/{id}.json"), b"{}")
+                    .unwrap();
+                store
+                    .write_scoped(format!("sessions/{id}.checkpoint.json"), b"{}")
+                    .unwrap();
+            }
+            let files = scoped_sessions(&store).unwrap();
+            assert_eq!(files.checkpoints, ["a", "b", "c", "z"]);
+            assert_eq!(files.transcripts, ["a", "b", "c", "z"]);
+        }
+    }
+
+    #[test]
+    fn tied_checkpoints_reconstruct_in_id_order_across_the_limit() {
+        let root = tempfile::tempdir().unwrap();
+        let mut ids: Vec<_> = (0..=MAX_RECONSTRUCTED)
+            .map(|i| format!("s{i:02}"))
+            .collect();
+        for id in &ids {
+            write(
+                root.path(),
+                &format!("sessions/{id}.checkpoint.json"),
+                r#"{"updated_at_unix_s":7}"#,
+            );
+        }
+        let events = reconstruct(root.path(), &ids);
+        let retained: Vec<_> = events
+            .iter()
+            .map(|e| e.session_id.as_ref().unwrap())
+            .collect();
+        assert_eq!(retained, ids[1..].iter().collect::<Vec<_>>());
+        ids.reverse();
+        assert_eq!(events, reconstruct(root.path(), &ids));
+        assert_eq!(events, snapshot_tenant("t", root.path()).events);
+    }
+
+    #[test]
     fn invitations_follow_submission_order_and_stop_after_feedback() {
         let dir = tempfile::tempdir().unwrap();
         let tenant =
@@ -706,6 +771,28 @@ mod tests {
         let snap = snapshot_tenant("t", t);
         assert_eq!(snap.first_completed_turn_unix_s, None);
         assert!(snap.events.iter().all(|e| e.kind != "completed"));
+    }
+
+    #[test]
+    fn masks_tokens_in_new_and_preexisting_onboarding_views() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = TenantStore::for_tenant(dir.path(), TenantId::remote("t").unwrap()).unwrap();
+        let key = "hf_0123456789abcdefghijklmnop";
+        record_submission(&store, "s", "openai", key);
+        let bytes = store.read_scoped(LEDGER).unwrap();
+        let mut old: Ledger = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(old.events[0].detail, "openai · hf_[redacted]");
+        old.events[0].detail = format!("openai · {key}");
+        old.feedback = Some(ExperienceFeedback {
+            rating: None,
+            comment: format!("token={key}"),
+        });
+        let original = serde_json::to_vec(&old).unwrap();
+        store.replace_scoped(LEDGER, &original).unwrap();
+        let snapshot = snapshot_tenant("t", store.root());
+        assert!(!serde_json::to_string(&snapshot).unwrap().contains(key));
+        assert_eq!(snapshot.events[0].detail, "openai · hf_[redacted]");
+        assert_eq!(store.read_scoped(LEDGER).unwrap(), original);
     }
 
     #[test]

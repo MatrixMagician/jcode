@@ -26,6 +26,7 @@ pub(in crate::tui::app) async fn begin_remote_send(
         auto_retry,
         retry_attempts,
         false,
+        None,
     )
     .await
 }
@@ -41,6 +42,7 @@ pub(in crate::tui::app) async fn begin_remote_send_with_origin(
     auto_retry: bool,
     retry_attempts: u8,
     jarvis_voice: bool,
+    reconcile_turn: Option<String>,
 ) -> Result<u64> {
     if let Err(error) = app.prepare_local_tools(remote).await {
         crate::logging::info(&format!(
@@ -88,6 +90,7 @@ pub(in crate::tui::app) async fn begin_remote_send_with_origin(
             system_reminder.clone(),
             app.active_skill.clone(),
             jarvis_voice,
+            reconcile_turn,
         )
         .await;
     let msg_id = match msg_id {
@@ -122,6 +125,7 @@ pub(in crate::tui::app) async fn begin_remote_send_with_origin(
         app.cloud_recovery_auto_pending = false;
     }
     app.current_message_id = Some(msg_id);
+    app.expire_local_resume_offer();
     app.deferred_stream_done_id = None;
     app.is_processing = true;
     app.status = ProcessingStatus::Sending;
@@ -135,6 +139,14 @@ pub(in crate::tui::app) async fn begin_remote_send_with_origin(
     app.last_stream_activity = Some(Instant::now());
     app.remote_resume_activity = None;
     app.reset_streaming_tps();
+    // A rejection can precede the first serving event. Preserve a control
+    // selection for failover, never the last response's observed identity.
+    app.hosted_failover_source =
+        if app.is_serverless_session() && !app.remote_serverless_account_confirmed {
+            app.serving_account()
+        } else {
+            None
+        };
     // New turn -> new API call: the next usage report must replace, not merge
     // into, the previous call's cache counters (issue #441). Newer servers
     // also emit KvCacheRequest per call, which re-arms this flag per call.
@@ -210,6 +222,26 @@ pub(in crate::tui::app) async fn submit_prepared_remote_input(
     remote: &mut RemoteConnection,
     prepared: input::PreparedInput,
 ) -> Result<()> {
+    submit_with_receipt_check(app, remote, prepared, None).await
+}
+
+pub(super) async fn submit_with_receipt_check(
+    app: &mut App,
+    remote: &mut RemoteConnection,
+    prepared: input::PreparedInput,
+    reconcile_turn: Option<String>,
+) -> Result<()> {
+    // A key press cannot lend receipt-check permission to a deferred send.
+    // Hold this prompt separately from any already queued or newer input.
+    if (!remote.has_loaded_history()
+        || app.remote_model_switch_in_flight
+        || app.auth_catalog_refresh_pending
+        || app.submit_input_on_startup)
+        && let Some(notice) = app.hosted_input_block()
+    {
+        app.hold_deferred_hosted_input(prepared, notice);
+        return Ok(());
+    }
     if app.remote_model_switch_in_flight || app.auth_catalog_refresh_pending {
         crate::logging::info(&format!(
             "RECOVERY_SUBMISSION_DEFERRED session_id={:?} request_id={:?} reason=model_setup content_bytes={} images={} replacing_pending={}",
@@ -249,6 +281,27 @@ pub(in crate::tui::app) async fn submit_prepared_remote_input(
         return Ok(());
     }
 
+    // Enter can run outside the follow-up loop while an older hosted daemon
+    // still rejects messages. Keep its already-staged prompt and any newer
+    // composer separate rather than silently replacing one with the other.
+    if app.remote_server_has_update == Some(true)
+        && let Some(delay) = hosted_reload_delay(app, remote)
+    {
+        if let Some(notice) = app.hosted_input_block() {
+            app.hold_deferred_hosted_input(prepared, notice);
+            return Ok(());
+        }
+        app.remote_queue_retry_not_before = Some(Instant::now() + delay);
+        if app.pending_prompt_before_history.is_some() || app.has_queued_followups() {
+            restore_prepared_remote_input(app, prepared);
+            app.set_status_notice("Server is reloading. Kept the new message as a draft");
+        } else {
+            app.pending_prompt_before_history = Some(prepared);
+            app.set_status_notice("Prompt queued until server reload finishes");
+        }
+        return Ok(());
+    }
+
     if let Some(command) = input::extract_input_shell_command(&prepared.expanded) {
         submit_remote_input_shell(app, remote, prepared.raw_input, command.to_string()).await?;
         return Ok(());
@@ -271,14 +324,19 @@ pub(in crate::tui::app) async fn submit_prepared_remote_input(
     // Keyboard dispatch propagates Err to the TUI event loop. A failed write
     // is recoverable: keep the consumed composer (including attachments) and
     // report it here rather than exiting the client or claiming delivery.
-    if let Err(error) = app
-        .begin_remote_send(
-            remote,
-            prepared.expanded.clone(),
-            prepared.images.clone(),
-            false,
-        )
-        .await
+    if let Err(error) = begin_remote_send_with_origin(
+        app,
+        remote,
+        prepared.expanded.clone(),
+        prepared.images.clone(),
+        false,
+        None,
+        false,
+        0,
+        false,
+        reconcile_turn,
+    )
+    .await
     {
         crate::logging::info(&format!(
             "RECOVERY_SUBMISSION_RESTORED session_id={:?} request_id={:?} content_bytes={} images={} queued={}",
@@ -324,7 +382,7 @@ pub(in crate::tui::app) async fn submit_remote_slash_input(
         // Box the shared dispatcher because its non-SSH fallback can call
         // this entry point. The SSH branch terminates in a wire send instead.
         return Box::pin(super::key_handling::submit_prepared_remote_enter_input(
-            app, remote, prepared,
+            app, remote, prepared, false,
         ))
         .await;
     }
@@ -534,6 +592,9 @@ fn queue_transcript_input(app: &mut App) {
 }
 
 fn submit_transcript_input(app: &mut App) {
+    if app.intercept_login_or_chat_key() {
+        return;
+    }
     // An armed new-session prompt takes precedence over steering or queueing.
     if input::route_prompt_to_new_session_local(app) {
         return;
@@ -552,6 +613,9 @@ async fn submit_remote_transcript_input(
     app: &mut App,
     remote: &mut RemoteConnection,
 ) -> Result<()> {
+    if app.intercept_login_or_chat_key() {
+        return Ok(());
+    }
     input::promote_dropped_images(app);
     if let Some(reason) = remote.video_send_error(&app.pending_images) {
         app.push_display_message(DisplayMessage::error(reason));
@@ -627,6 +691,7 @@ pub(super) async fn submit_remote_input_shell(
     }
 
     let request_id = remote.send_input_shell(command.clone()).await?;
+    app.note_client_action(crate::serverless::gateway::client_view::Action::Shell);
     app.current_message_id = Some(request_id);
     app.is_processing = true;
     app.status = ProcessingStatus::Sending;

@@ -8,12 +8,42 @@ use tokio::sync::{Notify, watch};
 /// permit across startup and coalesces bursts while either is busy.
 #[derive(Default)]
 pub(super) struct LiveProgress {
+    pub(super) worker: std::sync::OnceLock<Arc<worker::Binding>>,
     data: StdMutex<LiveTurnProgress>,
+    delivery_observer: std::sync::OnceLock<Box<dyn Fn() + Send + Sync>>,
+    lost_receipt: std::sync::OnceLock<()>,
     pub(super) changed: Notify,
     inbox_ready: Notify,
+    // Keep IDs until the executor exits, including the gap between inbox
+    // drain and publication of a user injection receipt. Never store text.
+    phone_inputs: StdMutex<std::collections::HashSet<uuid::Uuid>>,
+    /// The submitting relay can only resync its own named login. Never put
+    /// this authorization in a serializable progress or recovery snapshot.
+    pub(super) renewal_account: std::sync::OnceLock<String>,
 }
 
 impl LiveProgress {
+    /// Stop and usage expiry can drop an executor while it is draining events.
+    /// Neither can turn an already observed receipt loss into a known failure.
+    pub(super) fn preserve_failure(&self, error: anyhow::Error) -> anyhow::Error {
+        use super::continuity::Outcome;
+        use jcode_provider_core::recovery::HOSTED_UNKNOWN;
+        if self.lost_receipt.get().is_some() && Outcome::failure(&error) != Outcome::UnknownOutcome
+        {
+            return anyhow::anyhow!(
+                "{HOSTED_UNKNOWN} The turn stopped after a receipt was lost. Check the conversation and workspace. Do not repeat the operation."
+            );
+        }
+        error
+    }
+
+    pub(super) fn response_failed(&self) {
+        self.snapshot().delivery_lost = true;
+        if let Some(observe) = self.delivery_observer.get() {
+            observe();
+        }
+    }
+
     pub(super) fn snapshot(&self) -> std::sync::MutexGuard<'_, LiveTurnProgress> {
         self.data.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -56,6 +86,13 @@ pub struct LiveTurnProgress {
     /// Model of the same accepted native inference, not the submitted route.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub served_model: Option<String>,
+    /// Full session estimate, never a delta or evidence of work on this turn.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "jcode_provider_core::deserialize_session_api_cost"
+    )]
+    pub session_api_cost: Option<jcode_provider_core::SessionApiCost>,
     /// In-process SSE buffering and ordering, never replayable agent activity.
     #[doc(hidden)]
     #[serde(skip)]
@@ -64,6 +101,13 @@ pub struct LiveTurnProgress {
     /// worker, absent means unchanged on a delta (or an older gateway).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub execution_machine: Option<String>,
+    /// Display history independent of selection and inference activity.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "jcode_provider_core::deserialize_execution_environments"
+    )]
+    pub execution_environments: Option<Vec<jcode_provider_core::ExecutionEnvironment>>,
     /// An optional display hint, independent of assistant output and replay safety.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub silent_video_preview: bool,
@@ -104,13 +148,68 @@ pub struct LiveTurnProgress {
     /// This is per-leg transport state, not work or client-visible progress.
     #[serde(skip)]
     pub delivery_lost: bool,
-    /// A durable worker assignment or an admitted handoff can predate any
-    /// model output on the current SSE connection.
+    /// A durable worker assignment, an admitted handoff or a requested vault
+    /// write can predate any model output on the current SSE connection.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub committed: bool,
 }
 
 impl LiveTurnProgress {
+    /// Copy only the unseen suffix, never clone a large history just to drain
+    /// most of it. Keep the same replaceable display state as a full snapshot.
+    fn suffix(&self, (events, text): (usize, usize)) -> Option<Self> {
+        let events = self.events.get(events..)?;
+        let text = self.text.get(text..)?;
+        Some(Self {
+            events: events.to_vec(),
+            text: text.to_owned(),
+            seq: self.seq,
+            served_account: self.served_account.clone(),
+            served_model: self.served_model.clone(),
+            session_api_cost: self.session_api_cost,
+            execution_machine: self.execution_machine.clone(),
+            execution_environments: self.execution_environments.clone(),
+            silent_video_preview: self.silent_video_preview,
+            input_tokens: self.input_tokens,
+            output_tokens: self.output_tokens,
+            worker_live: self.worker_live.clone(),
+            committed: self.committed,
+            ..Default::default()
+        })
+    }
+
+    /// Capture on the executor task. Foreground calls can finish on a separate
+    /// task before the executor joins them. Never retain the turn or the error.
+    pub fn failure_reporter() -> Option<impl Fn(&anyhow::Error) + Send + Sync + 'static> {
+        let progress = Arc::downgrade(&current_progress()?);
+        Some(move |error: &anyhow::Error| {
+            use super::continuity::Outcome;
+            if Outcome::failure(error) == Outcome::UnknownOutcome
+                && let Some(progress) = progress.upgrade()
+            {
+                let _ = progress.lost_receipt.set(());
+            }
+        })
+    }
+
+    /// Register the live executor's one local delivery-loss observer. This is
+    /// only a hint to recheck a related connection, never cancellation or
+    /// authorization to run work. Detached viewers cannot trigger this signal.
+    pub fn on_delivery_loss(observe: impl Fn() + Send + Sync + 'static) {
+        let Some(progress) = current_progress() else {
+            return;
+        };
+        // Serialize registration with a failed initial flush. Never invoke
+        // external code with the progress lock held.
+        let snapshot = progress.snapshot();
+        if snapshot.delivery_lost {
+            drop(snapshot);
+            observe();
+        } else {
+            progress.delivery_observer.get_or_init(|| Box::new(observe));
+        }
+    }
+
     /// Status and todo snapshots may arrive before inference even starts.
     pub fn observed_work(&self) -> bool {
         self.committed
@@ -134,6 +233,9 @@ impl LiveTurnProgress {
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct InterleaveRequest {
     pub content: String,
+    /// Client input can be typed or voice input, never a machine notice.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_role: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub images: Vec<(String, String)>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -188,9 +290,12 @@ pub enum LiveTurnEvent {
     Todos {
         payload: String,
     },
-    /// A client interleave was injected into the remote agent loop.
+    /// A human interleave or a machine notice was injected remotely.
     Interleaved {
         content: String,
+        /// New gateways send `user` for typed input. Missing means legacy.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        display_role: Option<String>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         client_ids: Vec<String>,
     },
@@ -225,6 +330,27 @@ impl LiveVaultSync {
                 p.seq += 1;
             });
         }
+    }
+
+    /// A local OAuth refresh may already have superseded the proxy's login.
+    /// Asking for a vault write is itself a side effect. Commit to this turn
+    /// before emitting the request, even if inference hasn't started yet.
+    pub fn request_renewal(&self, account_key: &str) -> bool {
+        let Some(progress) = self.0.upgrade() else {
+            return false;
+        };
+        if progress.renewal_account.get().map(String::as_str) != Some(account_key) {
+            return false;
+        }
+        progress.update(|p| {
+            if p.delivery_lost || p.vault_sync_requested {
+                return false;
+            }
+            p.committed = true;
+            p.vault_sync_requested = true;
+            p.seq += 1;
+            true
+        })
     }
 
     pub fn request(&self) -> bool {
@@ -409,19 +535,63 @@ impl TurnCancellations {
         token: &str,
         request: InterleaveRequest,
     ) -> bool {
+        self.enqueue(tenant, session, token, request, None)
+    }
+
+    /// If the phone checked an executor, it cannot enqueue on a replacement
+    /// registered with the same ID during handoff or on a stopped executor.
+    pub(super) fn enqueue(
+        &self,
+        tenant: &str,
+        session: &str,
+        token: &str,
+        request: InterleaveRequest,
+        checked: Option<&Arc<LiveProgress>>,
+    ) -> bool {
         let state = self.0.lock().unwrap_or_else(|error| error.into_inner());
         let key = crate::isolation::turn_key(tenant, session, token);
-        let Some((_, progress)) = state.active.get(&key) else {
+        let Some((cancelled, progress)) = state.active.get(&key) else {
             return false;
         };
         let mut p = progress.snapshot();
         if p.inbox.len() >= MAX_PENDING_INTERLEAVES {
             return false;
         }
+        if let Some(checked) = checked {
+            if !Arc::ptr_eq(checked, progress) || *cancelled.borrow() {
+                return false;
+            }
+            let Some(id) = request
+                .client_id
+                .as_deref()
+                .and_then(|id| uuid::Uuid::parse_str(id).ok())
+            else {
+                return false;
+            };
+            let mut ids = progress
+                .phone_inputs
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if ids.len() >= 1024 || !ids.insert(id) {
+                return false;
+            }
+        }
         p.inbox.push(request);
         drop(p);
         progress.inbox_ready.notify_one();
         true
+    }
+
+    /// Only for reattaching the authenticated tenant to this specific session.
+    /// Legacy, untokened turns still count as busy, but cannot be reattached.
+    pub(super) fn active_turn_id(&self, tenant: &str, session: &str) -> Option<String> {
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .active
+            .keys()
+            .find(|(owner, id, _)| owner == tenant && id == session)
+            .map(|(_, _, token)| token.clone())
     }
 
     /// Only identities leave the registry, never turn/cancellation tokens.
@@ -467,38 +637,29 @@ impl TurnCancellations {
         })
     }
 
-    /// Register a turn, first cancelling any turn already active for the
-    /// session. Used when the submitting client knows the existing turn is
-    /// orphaned (its local server restarted, so nobody awaits its response).
-    /// Waits briefly for the stale turn to unwind before registering.
+    /// Only retire the named predecessor. Never chase a new owner that won
+    /// registration while the predecessor was unwinding.
     pub(super) async fn register_superseding(
         self: &Arc<Self>,
         tenant: &str,
         session: &str,
         token: &str,
+        previous: &str,
     ) -> Result<ActiveTurn> {
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
-        loop {
-            match self.register(tenant, session, token) {
-                Ok(active) => return Ok(active),
-                Err(error) if tokio::time::Instant::now() >= deadline => return Err(error),
-                Err(_) => {}
-            }
-            // The registry owns the only sender. Subscribe under its lock
-            // so removal cannot race the wait. Repeated Stop is not removal.
-            let mut stale =
-                {
-                    let state = self.0.lock().unwrap_or_else(|error| error.into_inner());
-                    let Some((signal, _)) = state.active.iter().find_map(|((t, s, _), entry)| {
-                        (t == tenant && s == session).then_some(entry)
-                    }) else {
-                        continue;
-                    };
-                    signal.send_replace(true);
-                    signal.subscribe()
-                };
+        let stale = {
+            let state = self.0.lock().unwrap_or_else(|error| error.into_inner());
+            let key = crate::isolation::turn_key(tenant, session, previous);
+            state.active.get(&key).map(|(signal, _)| {
+                signal.send_replace(true);
+                signal.subscribe()
+            })
+        };
+        // Removal drops the only sender. A repeated Stop is not removal.
+        if let Some(mut stale) = stale {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
             while let Ok(Ok(())) = tokio::time::timeout_at(deadline, stale.changed()).await {}
         }
+        self.register(tenant, session, token)
     }
 
     /// Only for the authenticated admin transcript. Never return the turn token.
@@ -515,8 +676,10 @@ impl TurnCancellations {
         Some(LiveTurnProgress {
             served_account: None,
             served_model: None,
+            session_api_cost: None,
             serving_updates: Default::default(),
             execution_machine: None,
+            execution_environments: None,
             silent_video_preview: p.silent_video_preview,
             text: p.text.clone(),
             events: p.events.clone(),
@@ -532,6 +695,7 @@ impl TurnCancellations {
         })
     }
 
+    #[cfg(test)]
     pub(super) fn progress(
         &self,
         tenant: &str,
@@ -542,21 +706,12 @@ impl TurnCancellations {
         Some(progress.snapshot().clone())
     }
 
-    /// Unlike ordinary /progress polling, /result replaces the original
-    /// response stream. The GET can observe a final answer but never a receipt.
-    pub(super) fn result_progress(
+    pub(super) fn live_progress(
         &self,
         tenant: &str,
         session: &str,
         token: &str,
-    ) -> Option<LiveTurnProgress> {
-        let progress = self.live_progress(tenant, session, token)?;
-        let mut p = progress.snapshot();
-        p.delivery_lost = true;
-        Some(p.clone())
-    }
-
-    fn live_progress(&self, tenant: &str, session: &str, token: &str) -> Option<Arc<LiveProgress>> {
+    ) -> Option<Arc<LiveProgress>> {
         let state = self.0.lock().unwrap_or_else(|error| error.into_inner());
         let key = crate::isolation::turn_key(tenant, session, token);
         state
@@ -609,6 +764,7 @@ pub(super) async fn handle_progress(
     method: &str,
     session_id: &str,
     turn_id: &str,
+    probe: bool,
     metrics: &Arc<StdMutex<GatewayMetrics>>,
 ) -> Result<()> {
     if method != "GET" {
@@ -635,12 +791,44 @@ pub(super) async fn handle_progress(
             .unwrap_or_else(|error| error.into_inner())
             .cancellations,
     );
-    match registry.progress(ctx.tenant_id().as_key(), session_id, turn_id) {
-        Some(progress) => {
-            let body = serde_json::to_vec(&progress)?;
-            respond(stream, "200 OK", "application/json", &body).await
-        }
+    let tenant = ctx.tenant_id().as_key();
+    match registry.live_progress(tenant, session_id, turn_id) {
+        Some(active) => active.respond_progress(stream, probe).await,
         None => respond(stream, "404 Not Found", "text/plain", b"no active turn").await,
+    }
+}
+
+impl LiveProgress {
+    // Always read the same leg we verified. Even a handoff with the same UUID
+    // must not inherit a previous leg's pending reads or delivery state.
+    pub(super) async fn respond_progress(&self, stream: &mut TcpStream, probe: bool) -> Result<()> {
+        let progress = if probe {
+            // An EOF on the worker doesn't replace the SSE. Return the replay
+            // fence and proof of life without history, inbox or worker cards.
+            let p = self.snapshot();
+            LiveTurnProgress {
+                seq: p.seq,
+                committed: p.observed_work(),
+                ..Default::default()
+            }
+        } else {
+            self.snapshot().clone()
+        };
+        let body = serde_json::to_vec(&progress)?;
+        respond(stream, "200 OK", "application/json", &body).await
+    }
+
+    /// Only /result replaces the original response stream.
+    pub(super) fn result_progress(
+        &self,
+        after: Option<(usize, usize)>,
+    ) -> (LiveTurnProgress, bool) {
+        let mut p = self.snapshot();
+        p.delivery_lost = true;
+        match after.and_then(|offset| p.suffix(offset)) {
+            Some(delta) => (delta, true),
+            None => (p.clone(), false),
+        }
     }
 }
 
@@ -686,6 +874,21 @@ pub(super) async fn handle_interleave(
     if request.content.trim().is_empty() && request.images.is_empty() {
         return respond(stream, "400 Bad Request", "text/plain", b"empty interleave").await;
     }
+    if let Some(warning) = jcode_provider_metadata::chat_key_warning(&request.content) {
+        return respond(stream, "400 Bad Request", "text/plain", warning.as_bytes()).await;
+    }
+    if !matches!(
+        request.display_role.as_deref(),
+        None | Some("user" | "jarvis_user")
+    ) {
+        return respond(
+            stream,
+            "400 Bad Request",
+            "text/plain",
+            b"invalid interleave role",
+        )
+        .await;
+    }
     let registry = Arc::clone(
         &metrics
             .lock()
@@ -711,6 +914,7 @@ pub(super) async fn handle_cancel(
     method: &str,
     session_id: &str,
     turn_id: &str,
+    forward: Option<&str>,
     metrics: &Arc<StdMutex<GatewayMetrics>>,
 ) -> Result<()> {
     if method != "POST" {
@@ -737,16 +941,53 @@ pub(super) async fn handle_cancel(
             .unwrap_or_else(|error| error.into_inner())
             .cancellations,
     );
-    match registry.cancel(ctx.tenant_id().as_key(), session_id, turn_id) {
-        Ok(()) => {
-            respond(
-                stream,
-                "202 Accepted",
-                "application/json",
-                br#"{"cancelled":true}"#,
-            )
-            .await
+    let tenant = ctx.tenant_id().as_key();
+    if let Some(current) = registry.live_progress(tenant, session_id, turn_id) {
+        return cancel_live(stream, ctx, session_id, turn_id, &registry, &current).await;
+    }
+    // A peer request only means "signal this execution". Never turn a
+    // missing local owner into another hop or an acknowledged tombstone.
+    let Some(_grant) = forward else {
+        return unconfirmed(stream).await;
+    };
+    #[cfg(target_os = "linux")]
+    if continuity::uuid(turn_id) {
+        let check = (ctx.clone(), session_id.to_owned(), turn_id.to_owned());
+        let leased = tokio::task::spawn_blocking(move || {
+            continuity::pending_elsewhere(&check.0, &check.1, &check.2)
+        })
+        .await;
+        if matches!(leased, Ok(Ok(true))) {
+            // An older generation may predate the native cancel descriptor.
+            // Use the existing verified one-hop bridge when it owns the lease.
+            let peers = metrics
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .phone_peers
+                .clone();
+            if let Some(stopped) = peers.cancel(ctx, session_id, turn_id, _grant).await {
+                return if stopped {
+                    accepted(stream).await
+                } else {
+                    unconfirmed(stream).await
+                };
+            }
         }
+        if worker::owner::route_cancel(stream, ctx, session_id, turn_id).await {
+            return Ok(());
+        }
+        // Registration can win the race while we check a shared lease.
+        if let Some(current) = registry.live_progress(tenant, session_id, turn_id) {
+            return cancel_live(stream, ctx, session_id, turn_id, &registry, &current).await;
+        }
+        if !matches!(leased, Ok(Ok(false))) {
+            return unconfirmed(stream).await;
+        }
+    }
+    // Stop may precede the initial submission. Retain the bounded local
+    // tombstone only when no other active lease has been identified.
+    match registry.cancel(tenant, session_id, turn_id) {
+        Ok(()) => accepted(stream).await,
         Err(_) => {
             respond(
                 stream,
@@ -757,6 +998,52 @@ pub(super) async fn handle_cancel(
             .await
         }
     }
+}
+
+pub(super) async fn cancel_live(
+    stream: &mut TcpStream,
+    ctx: &TenantContext,
+    session: &str,
+    turn: &str,
+    registry: &TurnCancellations,
+    expected: &Arc<LiveProgress>,
+) -> Result<()> {
+    let key = crate::isolation::turn_key(ctx.tenant_id().as_key(), session, turn);
+    let stopped = {
+        let state = registry.0.lock().unwrap_or_else(|e| e.into_inner());
+        state.active.get(&key).is_some_and(|(signal, active)| {
+            if !Arc::ptr_eq(expected, active) {
+                return false;
+            }
+            signal.send_replace(true);
+            true
+        })
+    };
+    if stopped {
+        accepted(stream).await
+    } else {
+        unconfirmed(stream).await
+    }
+}
+
+async fn accepted(stream: &mut TcpStream) -> Result<()> {
+    respond(
+        stream,
+        "202 Accepted",
+        "application/json",
+        br#"{"cancelled":true}"#,
+    )
+    .await
+}
+
+pub(super) async fn unconfirmed(stream: &mut TcpStream) -> Result<()> {
+    respond(
+        stream,
+        "503 Service Unavailable",
+        "text/plain",
+        b"could not confirm cancellation",
+    )
+    .await
 }
 
 #[cfg(test)]
@@ -792,6 +1079,7 @@ mod tests {
         let registry = Arc::new(TurnCancellations::default());
         let request = |text: &str| InterleaveRequest {
             content: text.into(),
+            display_role: Some("jarvis_user".into()),
             images: Vec::new(),
             client_id: Some("c1".into()),
         };
@@ -912,6 +1200,27 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn renewal_is_once_for_the_submitting_account_and_only_on_a_live_stream() {
+        let root = Arc::new(LiveProgress::default());
+        let sync = with_live_progress(root.clone(), async { LiveVaultSync::capture() }).await;
+        assert!(!sync.request_renewal("claude:a"));
+        root.renewal_account.set("claude:a".into()).unwrap();
+        assert!(!sync.request_renewal("claude:b"));
+        assert!(!sync.request_renewal("openai:a"));
+        root.snapshot().delivery_lost = true;
+        assert!(!sync.request_renewal("claude:a"));
+        assert!(!root.snapshot().observed_work());
+        root.snapshot().delivery_lost = false;
+        assert!(sync.request_renewal("claude:a"));
+        assert!(!sync.clone().request_renewal("claude:a"));
+        let p = root.snapshot();
+        assert!(p.committed && p.vault_sync_requested);
+        assert_eq!(p.seq, 1);
+        let encoded = serde_json::to_string(&*p).unwrap();
+        assert!(!encoded.contains("claude:a") && !encoded.contains("vault_sync_requested"));
+    }
+
+    #[tokio::test]
     async fn detached_worker_can_only_signal_its_original_live_turn() {
         let root = Arc::new(LiveProgress::default());
         let other = Arc::new(LiveProgress::default());
@@ -970,6 +1279,7 @@ mod tests {
         let _other = registry.register("b", "s", "t").unwrap();
         let message = |text: &str| InterleaveRequest {
             content: text.into(),
+            display_role: None,
             images: vec![],
             client_id: None,
         };
@@ -1013,7 +1323,7 @@ mod tests {
         });
         let start = tokio::time::Instant::now();
         let next = registry
-            .register_superseding("a", "s", "new")
+            .register_superseding("a", "s", "new", "old")
             .await
             .unwrap();
         unwind.await.unwrap();
@@ -1021,7 +1331,15 @@ mod tests {
         assert_eq!(start.elapsed(), Duration::ZERO);
         assert!(
             registry
-                .register_superseding("a", "s", "later")
+                .register_superseding("a", "s", "later", "old")
+                .await
+                .is_err()
+        );
+        assert!(!*next.signal.borrow());
+        assert_eq!(start.elapsed(), Duration::ZERO);
+        assert!(
+            registry
+                .register_superseding("a", "s", "later", "new")
                 .await
                 .is_err()
         );

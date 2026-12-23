@@ -54,6 +54,8 @@ include!("tests/resize_anchor.rs");
 include!("tests/recent_history.rs");
 include!("tests/input_copy_selection.rs");
 include!("tests/onboarding_flow.rs");
+include!("tests/guided_choice_events.rs");
+mod client_observation;
 include!("tests/onboarding_golden.rs");
 include!("tests/onboarding_eval.rs");
 include!("tests/onboarding_sim.rs");
@@ -89,6 +91,7 @@ include!("tests/slash_command_boundaries.rs");
 include!("tests/prompt_history_cross_session.rs");
 include!("tests/ssh_remote.rs");
 include!("tests/skill_startup.rs");
+include!("tests/serverless_local_resume.rs");
 
 #[test]
 fn kv_cache_signature_ignores_non_transmitted_message_metadata() {
@@ -871,6 +874,10 @@ fn remote_token_usage_records_cache_stats_before_done_and_dedupes_snapshots() {
     );
     app.handle_server_event(
         crate::protocol::ServerEvent::TokenUsage {
+            response_only: false,
+            prompt_tokens: None,
+            pricing: None,
+            cache_write_ttls: None,
             effective_budget: None,
             input: 63_762,
             output: 153,
@@ -895,6 +902,10 @@ fn remote_token_usage_records_cache_stats_before_done_and_dedupes_snapshots() {
 
     app.handle_server_event(
         crate::protocol::ServerEvent::TokenUsage {
+            response_only: false,
+            prompt_tokens: None,
+            pricing: None,
+            cache_write_ttls: None,
             effective_budget: None,
             input: 63_762,
             output: 153,
@@ -937,6 +948,8 @@ fn cache_stats_uses_remote_history_token_usage_totals() {
     app.remote_token_usage_totals = Some(crate::protocol::TokenUsageTotals {
         cache_prompt_tokens: Some(1_000_000),
         messages_with_token_usage: 3,
+        metered_cost_nanos: None,
+        partial: false,
         input_tokens: 1_250_000,
         output_tokens: 200_000,
         cache_reported_input_tokens: 1_000_000,
