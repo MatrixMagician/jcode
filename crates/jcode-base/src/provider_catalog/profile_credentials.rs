@@ -38,6 +38,19 @@ pub fn load_runtime_api_key(key_name: &str, env_file: &str) -> Option<String> {
     None
 }
 
+/// How the active named profile authenticates, for status text. `None` when no
+/// named profile is active.
+pub(crate) fn active_named_provider_profile_method_detail() -> Option<String> {
+    let (key_env, _env_file) = active_named_provider_profile_credential_source()?;
+    let no_auth =
+        jcode_env::var("JCODE_OPENROUTER_ALLOW_NO_AUTH").is_ok_and(|value| parse_bool_like(&value));
+    Some(if no_auth {
+        "endpoint without a required API key".to_string()
+    } else {
+        format!("API key (`{key_env}`)")
+    })
+}
+
 pub fn openai_compatible_profile_is_configured(profile: OpenAiCompatibleProfile) -> bool {
     // A named profile or unrelated Meta API key must not make this native
     // subscription route appear configured.

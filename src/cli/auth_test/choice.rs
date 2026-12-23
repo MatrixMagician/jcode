@@ -28,6 +28,11 @@ pub(crate) async fn auth_test_choice_plan(
     let Some(profile) = super::provider_init::profile_for_choice(choice) else {
         return Ok(AuthTestChoicePlan::Run { model: None });
     };
+    if profile.id == crate::provider_catalog::OPENAI_COMPAT_PROFILE.id
+        && let Some(plan) = named_profile_choice_plan().await?
+    {
+        return Ok(plan);
+    }
     let resolved = crate::provider_catalog::resolve_openai_compatible_profile(profile);
     if resolved.default_model.is_some() {
         return Ok(AuthTestChoicePlan::Run { model: None });
@@ -44,6 +49,65 @@ pub(crate) async fn auth_test_choice_plan(
         resolved.display_name,
         choice.as_arg_value()
     )))
+}
+
+/// Plan for the named profile (`--provider-profile`) occupying the generic
+/// `openai-compatible` slot, or `None` when no named profile is active.
+///
+/// The slot's own endpoint defaults to api.openai.com, so probing it would test
+/// a service the user did not select.
+async fn named_profile_choice_plan() -> Result<Option<AuthTestChoicePlan>> {
+    let Ok(name) = jcode_env::var("JCODE_NAMED_PROVIDER_PROFILE") else {
+        return Ok(None);
+    };
+    let Some(profile) = crate::config::config().providers.get(&name) else {
+        return Ok(None);
+    };
+    let is_model = |model: &&str| !model.is_empty();
+
+    if profile
+        .default_model
+        .as_deref()
+        .is_some_and(|model| !model.trim().is_empty())
+    {
+        return Ok(Some(AuthTestChoicePlan::Run { model: None }));
+    }
+    if let Some(model) = profile
+        .models
+        .iter()
+        .map(|model| model.id.trim())
+        .find(is_model)
+    {
+        return Ok(Some(AuthTestChoicePlan::Run {
+            model: Some(model.to_string()),
+        }));
+    }
+
+    // No model is configured, so ask the endpoint even if the profile opts out
+    // of catalog refreshes. The runtime applies the profile's own auth style.
+    let mut profile = profile.clone();
+    profile.model_catalog = true;
+    let models =
+        jcode_provider_openrouter_runtime::OpenRouterProvider::new_named_openai_compatible(
+            &name, &profile,
+        )?
+        .refresh_models()
+        .await
+        .with_context(|| format!("Failed to list models for provider profile '{name}'"))?;
+    Ok(Some(
+        match models
+            .iter()
+            .map(|model| model.id.trim())
+            .find(is_model)
+        {
+            Some(model) => AuthTestChoicePlan::Run {
+                model: Some(model.to_string()),
+            },
+            None => AuthTestChoicePlan::Skip(format!(
+                "Skipped: provider profile '{name}' reported no models. Re-run `jcode --provider-profile {name} --model <model> auth-test` or set its default_model first."
+            )),
+        },
+    ))
 }
 
 pub(crate) fn tool_smoke_skip_detail_for_choice(

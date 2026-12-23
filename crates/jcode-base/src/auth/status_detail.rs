@@ -81,7 +81,12 @@ impl AuthStatus {
             crate::provider_catalog::LoginProviderTarget::OpenAiCompatible(profile) => {
                 let resolved = crate::provider_catalog::resolve_openai_compatible_profile(profile);
                 if self.state_for_provider(provider) == AuthState::Available {
-                    if resolved.requires_api_key {
+                    if profile.id == crate::provider_catalog::OPENAI_COMPAT_PROFILE.id
+                        && let Some(detail) =
+                            crate::provider_catalog::profile_credentials::active_named_provider_profile_method_detail()
+                    {
+                        detail
+                    } else if resolved.requires_api_key {
                         format!("API key (`{}`)", resolved.api_key_env)
                     } else if crate::provider_catalog::load_api_key_from_env_or_config(
                         &resolved.api_key_env,

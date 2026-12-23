@@ -10,7 +10,7 @@ pub const OPENAI_COMPAT_LOCAL_ENABLED_ENV: &str = "JCODE_OPENAI_COMPAT_LOCAL_ENA
 pub const MINIMAX_CHINA_API_BASE: &str = "https://api.minimaxi.com/v1";
 pub const MINIMAX_CHINA_SETUP_URL: &str = "https://platform.minimaxi.com/docs/llms.txt";
 
-mod profile_credentials;
+pub(crate) mod profile_credentials;
 pub use profile_credentials::{
     load_openai_compatible_profile_api_key, load_runtime_api_key,
     openai_compatible_profile_is_configured,

@@ -1535,6 +1535,8 @@ async fn one_shot_cleanup_preserves_the_original_command_error() {
     }
 }
 
+#[path = "commands/tests/auth_test_named_profile_tests.rs"]
+mod auth_test_named_profile;
 #[path = "commands/tests/cloud_sessions_tests.rs"]
 mod cloud_sessions;
 #[path = "commands/tests/ndjson_metadata_tests.rs"]
