@@ -248,11 +248,7 @@ pub(crate) fn configure_provider_profile(
             shell_quote(&name),
             shell_quote(&model)
         ),
-        auth_test_command: format!(
-            "jcode --provider-profile {} auth-test --prompt {}",
-            shell_quote(&name),
-            shell_quote("Reply exactly JCODE_PROVIDER_SETUP_OK")
-        ),
+        auth_test_command: format!("jcode --provider-profile {} auth-test", shell_quote(&name)),
     })
 }
 
@@ -679,6 +675,12 @@ mod tests {
         let report = configure_provider_profile(base_options()).expect("configure provider");
 
         assert_eq!(report.profile, "my-api");
+        // No `--prompt`: auth-test passes only on the replies its own prompts
+        // ask for, and an override also replaces the tool-call instructions.
+        assert_eq!(
+            report.auth_test_command,
+            "jcode --provider-profile my-api auth-test"
+        );
         let config = std::fs::read_to_string(&config_path).expect("read config");
         assert!(config.contains("# keep this comment"));
         assert!(config.contains("default_provider = \"my-api\""));
